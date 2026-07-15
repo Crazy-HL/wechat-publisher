@@ -16,6 +16,11 @@ const initialProfile: BrandProfileInput = {
   defaultColor: "#ee7246",
 };
 
+type Feedback = {
+  kind: "success" | "error";
+  message: string;
+};
+
 const fieldStyle: CSSProperties = {
   width: "100%",
   marginTop: 7,
@@ -55,7 +60,7 @@ export function BrandProfileForm() {
   const [forbiddenPhrases, setForbiddenPhrases] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [status, setStatus] = useState("");
+  const [feedback, setFeedback] = useState<Feedback | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -77,7 +82,10 @@ export function BrandProfileForm() {
       })
       .catch(() => {
         if (active) {
-          setStatus("无法读取品牌档案，请稍后重试。");
+          setFeedback({
+            kind: "error",
+            message: "无法读取品牌档案，请稍后重试。",
+          });
         }
       })
       .finally(() => {
@@ -101,7 +109,7 @@ export function BrandProfileForm() {
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setSaving(true);
-    setStatus("");
+    setFeedback(null);
 
     try {
       const response = await fetch("/api/settings/brand", {
@@ -122,9 +130,12 @@ export function BrandProfileForm() {
       setColumns(toLines(result.brand.columns));
       setKeywords(toLines(result.brand.keywords));
       setForbiddenPhrases(toLines(result.brand.forbiddenPhrases));
-      setStatus("品牌档案已保存。");
+      setFeedback({ kind: "success", message: "品牌档案已保存。" });
     } catch {
-      setStatus("品牌档案保存失败，请检查必填项后重试。");
+      setFeedback({
+        kind: "error",
+        message: "品牌档案保存失败，请检查必填项后重试。",
+      });
     } finally {
       setSaving(false);
     }
@@ -259,7 +270,11 @@ export function BrandProfileForm() {
           </button>
         </fieldset>
       </form>
-      {status ? <p role="status">{status}</p> : null}
+      {feedback ? (
+        <p role={feedback.kind === "error" ? "alert" : "status"}>
+          {feedback.message}
+        </p>
+      ) : null}
     </section>
   );
 }

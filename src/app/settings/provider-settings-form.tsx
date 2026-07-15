@@ -27,6 +27,11 @@ type ProviderResponse = {
   image: (Omit<ImageDraft, "apiKey"> & { hasApiKey: boolean }) | null;
 };
 
+type Feedback = {
+  kind: "success" | "error";
+  message: string;
+};
+
 const initialText: TextDraft = {
   baseUrl: "",
   apiKey: "",
@@ -73,7 +78,7 @@ export function ProviderSettingsForm() {
   const [image, setImage] = useState(initialImage);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
-  const [status, setStatus] = useState("");
+  const [feedback, setFeedback] = useState<Feedback | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -97,7 +102,10 @@ export function ProviderSettingsForm() {
       })
       .catch(() => {
         if (active) {
-          setStatus("无法读取模型设置，请稍后重试。");
+          setFeedback({
+            kind: "error",
+            message: "无法读取模型设置，请稍后重试。",
+          });
         }
       })
       .finally(() => {
@@ -112,7 +120,7 @@ export function ProviderSettingsForm() {
 
   async function submit(kind: "text" | "image", action: "save" | "test") {
     setBusy(`${kind}-${action}`);
-    setStatus("");
+    setFeedback(null);
     const draft = kind === "text" ? text : image;
     const payload = {
       kind,
@@ -154,17 +162,19 @@ export function ProviderSettingsForm() {
           }));
         }
       }
-      setStatus(
-        `${kind === "text" ? "文本" : "图片"}模型${
+      setFeedback({
+        kind: "success",
+        message: `${kind === "text" ? "文本" : "图片"}模型${
           action === "save" ? "设置已保存" : "连接成功"
         }。`,
-      );
+      });
     } catch {
-      setStatus(
-        `${kind === "text" ? "文本" : "图片"}模型${
+      setFeedback({
+        kind: "error",
+        message: `${kind === "text" ? "文本" : "图片"}模型${
           action === "save" ? "保存失败" : "连接失败"
         }，请检查设置后重试。`,
-      );
+      });
     } finally {
       setBusy(null);
     }
@@ -390,7 +400,11 @@ export function ProviderSettingsForm() {
         </section>
       </fieldset>
 
-      {status ? <p role="status">{status}</p> : null}
+      {feedback ? (
+        <p role={feedback.kind === "error" ? "alert" : "status"}>
+          {feedback.message}
+        </p>
+      ) : null}
     </section>
   );
 }

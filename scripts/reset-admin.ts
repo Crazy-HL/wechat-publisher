@@ -29,6 +29,16 @@ type RunResetAdminCliOptions = ResetPaths & {
   reset(options: ResetPaths & { nextPassword: string }): Promise<void>;
 };
 
+export function assertSupportedResetPlatform(
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (platform !== "darwin" && platform !== "linux") {
+    throw new Error(
+      `admin:reset requires macOS or Linux because secure password input depends on POSIX stty; current platform: ${platform}`,
+    );
+  }
+}
+
 export async function runResetAdminCli(
   options: RunResetAdminCliOptions,
 ): Promise<void> {
@@ -297,6 +307,7 @@ async function resetFromPaths(
 }
 
 async function main() {
+  assertSupportedResetPlatform();
   const paths = createRuntimePaths();
   await runResetAdminCli({
     databasePath: paths.databasePath,

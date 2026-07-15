@@ -2,6 +2,7 @@
   "name": "wechat-publisher",
   "private": true,
   "scripts": {
+    "prebuild": "tsx scripts/check-next-types.ts",
     "dev": "tsx scripts/run-app.ts dev",
     "build": "next build",
     "start": "tsx scripts/run-app.ts start",
@@ -44,5 +45,13 @@
     "tsx": "4.23.1",
     "typescript": "5.9.3",
     "vitest": "4.1.10"
-  }
+  },
+  "engines": {
+    "node": ">=24 <25"
+  },
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "packageManager": "npm@11.16.0"
 }
