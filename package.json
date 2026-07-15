@@ -2,9 +2,9 @@
   "name": "wechat-publisher",
   "private": true,
   "scripts": {
-    "dev": "node scripts/dev.mjs",
+    "dev": "tsx scripts/run-app.ts dev",
     "build": "next build",
-    "start": "next start -H 127.0.0.1",
+    "start": "tsx scripts/run-app.ts start",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

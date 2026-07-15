@@ -1,4 +1,3 @@
-import { access } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { Writable } from "node:stream";
@@ -6,6 +5,10 @@ import { join, resolve } from "node:path";
 import { createDatabase } from "../src/modules/db/client";
 import { migrateDatabase } from "../src/modules/db/migrate";
 import { resetAdministratorPassword } from "../src/modules/auth/reset";
+import {
+  applicationLockPath,
+  probeApplicationLock,
+} from "../src/modules/auth/application-lock";
 
 export type ResetAdminPrompt = {
   write(message: string): void;
@@ -112,15 +115,6 @@ function createTerminalPrompt(): ResetAdminPrompt {
   };
 }
 
-async function pathExists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function resetFromPaths(
   options: ResetPaths & { nextPassword: string },
 ): Promise<void> {
@@ -140,7 +134,7 @@ async function main() {
     machineKeyPath: join(dataDirectory, "machine.key"),
     sessionKeyPath: join(dataDirectory, "session.key"),
     prompt: createTerminalPrompt(),
-    isAppLockActive: () => pathExists(join(process.cwd(), ".next", "dev", "lock")),
+    isAppLockActive: () => probeApplicationLock(applicationLockPath()),
     reset: resetFromPaths,
   });
 }
