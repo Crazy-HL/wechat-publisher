@@ -6,8 +6,7 @@ import { fileURLToPath } from "node:url";
 async function main() {
   const checkout = process.env.E2E_FIXTURE_CHECKOUT;
   const control = process.env.E2E_FIXTURE_CONTROL;
-  const lockRoot = process.env.E2E_FIXTURE_LOCK_ROOT;
-  if (!checkout || !control || !lockRoot) {
+  if (!checkout || !control) {
     throw new Error("Missing E2E fixture parent paths");
   }
   const fixtureDirectory = dirname(fileURLToPath(import.meta.url));
@@ -20,7 +19,6 @@ async function main() {
         ...process.env,
         E2E_FIXTURE_CHECKOUT: checkout,
         E2E_FIXTURE_CONTROL: control,
-        E2E_FIXTURE_LOCK_ROOT: lockRoot,
       },
       stdio: "ignore",
     },

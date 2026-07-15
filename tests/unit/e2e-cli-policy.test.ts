@@ -65,6 +65,7 @@ describe("Playwright CLI argument policy", () => {
       PW_TEST_REPORTER: "html",
       PLAYWRIGHT_REPORTER: "html",
       PW_TEST_DEBUG_REPORTERS: "1",
+      WECHAT_PUBLISHER_E2E_PROCESS_MARKER: "forged-marker",
       NO_COLOR: "1",
     };
     for (const [name, value] of Object.entries(unsafeEnvironment)) {
@@ -85,7 +86,6 @@ describe("Playwright CLI argument policy", () => {
           ],
           environment: { E2E_CAPTURE_PATH: capturePath },
         },
-        lockRoot: join(root, "locks"),
       }),
     ).resolves.toMatchObject({ exitCode: 0 });
     await expect(readFile(capturePath, "utf8")).resolves.toBe(
@@ -115,7 +115,6 @@ describe("Playwright CLI argument policy", () => {
             `require("node:fs").mkdirSync("playwright-report", { recursive: true }); process.exit(1);`,
           ],
         },
-        lockRoot: join(root, "locks"),
       }),
     ).resolves.toMatchObject({ exitCode: 1 });
     await expect(stat(join(checkout, "playwright-report"))).rejects.toMatchObject({
@@ -132,9 +131,7 @@ describe("Playwright CLI argument policy", () => {
     cleanups.push(() => rm(root, { recursive: true, force: true }));
 
     await expect(
-      runAuditedE2ESuite(["--output=../escaped-results"], checkout, {
-        lockRoot: join(root, "locks"),
-      }),
+      runAuditedE2ESuite(["--output=../escaped-results"], checkout),
     ).rejects.toThrow(/--output.*not allowed/i);
     await expect(readFile(sentinel, "utf8")).resolves.toBe(
       "not owned by this invocation\n",

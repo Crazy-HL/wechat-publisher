@@ -2,13 +2,12 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import net from "node:net";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  e2eProcessMarkerEnvironmentVariable,
-  processCommandHasExactEnvironmentMarker,
-} from "../e2e/process-lifecycle";
+
+const require = createRequire(import.meta.url);
 
 const cleanups: Array<() => Promise<void>> = [];
 const children: ChildProcess[] = [];
@@ -36,11 +35,10 @@ async function createHarness() {
   const root = await mkdtemp(join(tmpdir(), "wechat-e2e-lifecycle-"));
   const checkout = join(root, "checkout");
   const control = join(root, "control");
-  const lockRoot = join(root, "locks");
   await mkdir(join(checkout, "node_modules"), { recursive: true });
   await writeFile(join(checkout, "tsconfig.json"), "{}\n");
   cleanups.push(() => rm(root, { recursive: true, force: true }));
-  return { root, checkout, control, lockRoot };
+  return { root, checkout, control };
 }
 
 async function waitForFile(path: string, timeoutMs = 5_000): Promise<string> {
@@ -96,77 +94,18 @@ async function expectNoResidue(checkout: string) {
 
 const describePosix = process.platform === "win32" ? describe.skip : describe;
 
-describe("E2E process marker matching", () => {
-  it("matches only the exact inherited environment token", () => {
-    const marker = "0123456789abcdef";
-    const name = e2eProcessMarkerEnvironmentVariable;
-    expect(
-      processCommandHasExactEnvironmentMarker(
-        `node fixture.js ${name}=${marker} OTHER=value`,
-        marker,
-      ),
-    ).toBe(true);
-    expect(
-      processCommandHasExactEnvironmentMarker(
-        `node fixture.js ${name}=${marker}-suffix OTHER=value`,
-        marker,
-      ),
-    ).toBe(false);
-    expect(
-      processCommandHasExactEnvironmentMarker(
-        `node fixture.js ${name}=prefix-${marker} OTHER=value`,
-        marker,
-      ),
-    ).toBe(false);
-    expect(
-      processCommandHasExactEnvironmentMarker(
-        `node fixture.js OTHER_${name}=${marker} OTHER=value`,
-        marker,
-      ),
-    ).toBe(false);
-  });
-});
-
 describePosix("isolated E2E suite subprocess lifecycle", () => {
-  it("finds and terminates a marker-owned detached server after its managed parent exits immediately", async () => {
+  it("terminates a cooperatively registered detached server after its launcher exits immediately", async () => {
     const harness = await createHarness();
-    const unrelatedControl = join(harness.root, "unrelated-control");
-    await mkdir(unrelatedControl, { recursive: true });
-    const unrelated = spawn(
-      process.execPath,
-      [join(process.cwd(), "tests/fixtures/e2e-detached-server.mjs")],
-      {
-        detached: true,
-        env: {
-          ...process.env,
-          E2E_FIXTURE_CONTROL: unrelatedControl,
-          WECHAT_PUBLISHER_E2E_PROCESS_MARKER: "unrelated-exact-marker",
-        },
-        stdio: "ignore",
-      },
-    );
-    children.push(unrelated);
-    if (!unrelated.pid) throw new Error("Unrelated fixture did not start");
-    fixtureProcessIds.add(unrelated.pid);
-    await waitForFile(join(unrelatedControl, "ready"));
-    const unrelatedPort = Number(
-      await readFile(join(unrelatedControl, "port"), "utf8"),
-    );
-
     const host = spawn(
       process.execPath,
-      [
-        "--import",
-        "tsx",
-        join(process.cwd(), "tests/fixtures/e2e-suite-host.ts"),
-      ],
+      ["--import", "tsx", join(process.cwd(), "tests/fixtures/e2e-suite-host.ts")],
       {
         detached: true,
         env: {
           ...process.env,
           E2E_FIXTURE_CHECKOUT: harness.checkout,
           E2E_FIXTURE_CONTROL: harness.control,
-          E2E_FIXTURE_LOCK_ROOT: harness.lockRoot,
           E2E_FIXTURE_EXIT_AFTER_SPAWN: "1",
         },
         stdio: "ignore",
@@ -174,17 +113,63 @@ describePosix("isolated E2E suite subprocess lifecycle", () => {
     );
     children.push(host);
     if (!host.pid) throw new Error("Fixture host did not start");
+    const serverPid = Number(await waitForFile(join(harness.control, "server.pid")));
+    const port = Number(await waitForFile(join(harness.control, "port")));
+    fixtureProcessIds.add(serverPid);
+
     const [code, signal] = await once(host, "exit");
     expect({ code, signal }).toEqual({ code: 0, signal: null });
-
-    const serverPid = Number(
-      await waitForFile(join(harness.control, "server.pid")),
-    );
-    const port = Number(await readFile(join(harness.control, "port"), "utf8"));
-    fixtureProcessIds.add(serverPid);
     await waitForDead(serverPid);
     fixtureProcessIds.delete(serverPid);
     await expectPortClosed(port);
+    await expectNoResidue(harness.checkout);
+  });
+
+  it("does not adopt an unrelated process whose argv contains the exact suite marker", async () => {
+    const harness = await createHarness();
+    const host = spawn(
+      process.execPath,
+      ["--import", "tsx", join(process.cwd(), "tests/fixtures/e2e-suite-host.ts")],
+      {
+        detached: true,
+        env: {
+          ...process.env,
+          E2E_FIXTURE_CHECKOUT: harness.checkout,
+          E2E_FIXTURE_CONTROL: harness.control,
+        },
+        stdio: "ignore",
+      },
+    );
+    children.push(host);
+    if (!host.pid) throw new Error("Fixture host did not start");
+    await waitForFile(join(harness.control, "ready"));
+    const suiteToken = (await waitForFile(join(harness.control, "suite-token"))).trim();
+
+    const unrelatedControl = join(harness.root, "unrelated-control");
+    await mkdir(unrelatedControl, { recursive: true });
+    const unrelated = spawn(
+      process.execPath,
+      [
+        "--import",
+        require.resolve("tsx"),
+        join(process.cwd(), "tests/fixtures/e2e-detached-server.mjs"),
+        `WECHAT_PUBLISHER_E2E_PROCESS_MARKER=${suiteToken}`,
+      ],
+      {
+        detached: true,
+        env: { ...process.env, E2E_FIXTURE_CONTROL: unrelatedControl },
+        stdio: "ignore",
+      },
+    );
+    children.push(unrelated);
+    if (!unrelated.pid) throw new Error("Unrelated fixture did not start");
+    fixtureProcessIds.add(unrelated.pid);
+    await waitForFile(join(unrelatedControl, "ready"));
+    const unrelatedPort = Number(await readFile(join(unrelatedControl, "port"), "utf8"));
+
+    const hostExit = once(host, "exit");
+    process.kill(-host.pid, "SIGTERM");
+    await hostExit;
     await expectNoResidue(harness.checkout);
 
     expect(isAlive(unrelated.pid)).toBe(true);
@@ -210,7 +195,6 @@ describePosix("isolated E2E suite subprocess lifecycle", () => {
           ...process.env,
           E2E_FIXTURE_CHECKOUT: harness.checkout,
           E2E_FIXTURE_CONTROL: harness.control,
-          E2E_FIXTURE_LOCK_ROOT: harness.lockRoot,
         },
         stdio: "ignore",
       },
@@ -252,7 +236,6 @@ describePosix("isolated E2E suite subprocess lifecycle", () => {
           ...process.env,
           E2E_FIXTURE_CHECKOUT: harness.checkout,
           E2E_FIXTURE_CONTROL: harness.control,
-          E2E_FIXTURE_LOCK_ROOT: harness.lockRoot,
         },
         stdio: "ignore",
       },
@@ -301,7 +284,6 @@ describePosix("isolated E2E suite subprocess lifecycle", () => {
           ...process.env,
           E2E_FIXTURE_CHECKOUT: harness.checkout,
           E2E_FIXTURE_CONTROL: harness.control,
-          E2E_FIXTURE_LOCK_ROOT: harness.lockRoot,
           E2E_FIXTURE_IGNORE_SIGNALS: "1",
         },
         stdio: "ignore",

@@ -1,32 +1,31 @@
-import { createHash } from "node:crypto";
-import { chmod, lstat, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
-import {
-  acquireApplicationLock,
-  applicationLockIsOwnedBy,
-  isApplicationProcessAlive,
-  releaseApplicationLockAndRemoveOwnedQuarantine,
-  type ApplicationLock,
-  type ApplicationLockOwner,
-} from "../../src/modules/auth/application-lock";
+import { createHash, randomBytes } from "node:crypto";
+import { chmod, lstat, readdir, rm } from "node:fs/promises";
+import net, { type Server } from "node:net";
+import { join, resolve } from "node:path";
 import { e2eRuntimeRoot } from "./runtime";
 
 export const e2eSuiteTokenEnvironmentVariable =
   "WECHAT_PUBLISHER_E2E_SUITE_TOKEN";
+export const e2eSuiteLockPortEnvironmentVariable =
+  "WECHAT_PUBLISHER_E2E_SUITE_LOCK_PORT";
 
 export type E2ESuiteOwnershipOptions = {
-  lockRoot?: string;
-  processId?: number;
+  candidatePorts?: number[];
 };
 
 export type E2ESuiteOwnership = {
-  readonly lockPath: string;
+  readonly lockPort: number;
   readonly ownerToken: string;
   readonly runtimeRoot: string;
   assertOwned(): Promise<void>;
   resetRuntime(): Promise<void>;
   release(): Promise<void>;
+};
+
+type LockAnnouncement = {
+  version: 1;
+  checkoutIdentity: string;
+  ownerToken: string;
 };
 
 function hasErrorCode(error: unknown, code: string): boolean {
@@ -35,6 +34,39 @@ function hasErrorCode(error: unknown, code: string): boolean {
     error !== null &&
     "code" in error &&
     error.code === code
+  );
+}
+
+function checkoutIdentity(checkoutRoot: string): string {
+  return createHash("sha256").update(resolve(checkoutRoot)).digest("hex");
+}
+
+function validPort(value: unknown): value is number {
+  return Number.isSafeInteger(value) && Number(value) >= 1024 && Number(value) <= 65535;
+}
+
+function validAnnouncement(value: unknown): value is LockAnnouncement {
+  if (typeof value !== "object" || value === null) return false;
+  const announcement = value as Partial<LockAnnouncement>;
+  return (
+    announcement.version === 1 &&
+    typeof announcement.checkoutIdentity === "string" &&
+    /^[a-f0-9]{64}$/.test(announcement.checkoutIdentity) &&
+    typeof announcement.ownerToken === "string" &&
+    /^[A-Za-z0-9_-]{16,128}$/.test(announcement.ownerToken)
+  );
+}
+
+export function e2eSuiteLockCandidatePorts(
+  checkoutRoot = process.cwd(),
+): number[] {
+  const digest = createHash("sha256").update(resolve(checkoutRoot)).digest();
+  const seed = digest.readUInt16BE(0);
+  const first = 49_152;
+  const count = 16_384;
+  return Array.from(
+    { length: 64 },
+    (_, index) => first + ((seed + index * 4_051) % count),
   );
 }
 
@@ -55,9 +87,7 @@ async function makeTreeOwnerWritable(path: string): Promise<void> {
   if (details.isDirectory()) {
     await chmod(path, 0o700);
     const entries = await readdir(path);
-    await Promise.all(
-      entries.map((entry) => makeTreeOwnerWritable(join(path, entry))),
-    );
+    await Promise.all(entries.map((entry) => makeTreeOwnerWritable(join(path, entry))));
     return;
   }
   await chmod(path, 0o600);
@@ -68,94 +98,100 @@ async function removeRuntimeTree(path: string): Promise<void> {
   await rm(path, { recursive: true, force: true });
 }
 
-function defaultLockRoot(): string {
-  return join(tmpdir(), "wechat-publisher-e2e-suite-locks");
+function announce(server: Server, announcement: LockAnnouncement) {
+  server.on("connection", (socket) => {
+    socket.end(`${JSON.stringify(announcement)}\n`);
+  });
 }
 
-function isApplicationLockOwner(value: unknown): value is ApplicationLockOwner {
-  if (typeof value !== "object" || value === null) return false;
-  const owner = value as Partial<ApplicationLockOwner>;
-  return (
-    owner.version === 1 &&
-    typeof owner.token === "string" &&
-    /^[A-Za-z0-9_-]{8,128}$/.test(owner.token) &&
-    typeof owner.pid === "number" &&
-    Number.isSafeInteger(owner.pid) &&
-    owner.pid > 0
-  );
+async function listen(server: Server, port: number): Promise<void> {
+  await new Promise<void>((resolveListen, reject) => {
+    const onError = (error: Error) => {
+      server.off("listening", onListening);
+      reject(error);
+    };
+    const onListening = () => {
+      server.off("error", onError);
+      resolveListen();
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen({ host: "127.0.0.1", port, exclusive: true });
+  });
 }
 
-async function garbageCollectStaleE2ETombstones(
-  lockPath: string,
-  ownerToken: string,
-): Promise<void> {
-  if (!(await applicationLockIsOwnedBy(lockPath, ownerToken))) {
-    throw new Error("Isolated E2E suite ownership was lost");
-  }
-  const prefix = `.${basename(lockPath)}.quarantine.owner-`;
-  let entries: string[];
-  try {
-    entries = await readdir(dirname(lockPath));
-  } catch (error) {
-    if (hasErrorCode(error, "ENOENT")) return;
-    throw error;
-  }
-  for (const entry of entries) {
-    if (!entry.startsWith(prefix)) continue;
-    const tombstonePath = join(dirname(lockPath), entry);
-    let owner: unknown;
-    try {
-      owner = JSON.parse(
-        await readFile(join(tombstonePath, "owner.json"), "utf8"),
-      );
-    } catch {
-      continue;
-    }
-    if (
-      isApplicationLockOwner(owner) &&
-      entry === `${prefix}${owner.token}` &&
-      !isApplicationProcessAlive(owner.pid)
-    ) {
-      await rm(tombstonePath, { recursive: true, force: true });
-    }
-  }
-  if (!(await applicationLockIsOwnedBy(lockPath, ownerToken))) {
-    throw new Error("Isolated E2E suite ownership was lost");
-  }
+async function close(server: Server): Promise<void> {
+  if (!server.listening) return;
+  await new Promise<void>((resolveClose, reject) => {
+    server.close((error) => (error ? reject(error) : resolveClose()));
+  });
 }
 
-export function e2eSuiteLockPath(
-  checkoutRoot = process.cwd(),
-  lockRoot = defaultLockRoot(),
-): string {
-  const checkoutIdentity = createHash("sha256")
-    .update(resolve(checkoutRoot))
-    .digest("hex")
-    .slice(0, 24);
-  return join(lockRoot, checkoutIdentity, "suite.lock");
+async function probe(port: number): Promise<LockAnnouncement | undefined> {
+  if (!validPort(port)) return undefined;
+  return await new Promise<LockAnnouncement | undefined>((resolveProbe) => {
+    const socket = net.connect({ host: "127.0.0.1", port });
+    let settled = false;
+    let contents = "";
+    const finish = (value?: LockAnnouncement) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolveProbe(value);
+    };
+    socket.setEncoding("utf8");
+    socket.setTimeout(500, () => finish());
+    socket.on("data", (chunk: string) => {
+      contents += chunk;
+      if (contents.length > 2048) finish();
+      const newline = contents.indexOf("\n");
+      if (newline < 0) return;
+      try {
+        const value: unknown = JSON.parse(contents.slice(0, newline));
+        finish(validAnnouncement(value) ? value : undefined);
+      } catch {
+        finish();
+      }
+    });
+    socket.once("error", () => finish());
+    socket.once("end", () => {
+      if (settled) return;
+      try {
+        const value: unknown = JSON.parse(contents.trim());
+        finish(validAnnouncement(value) ? value : undefined);
+      } catch {
+        finish();
+      }
+    });
+  });
 }
 
 function createOwnership(
   checkoutRoot: string,
-  lockPath: string,
-  lock: ApplicationLock,
+  server: Server,
+  announcement: LockAnnouncement,
+  lockPort: number,
 ): E2ESuiteOwnership {
   const runtimeRoot = e2eRuntimeRoot(checkoutRoot);
   let released = false;
   let releasePromise: Promise<void> | undefined;
 
   async function assertOwned() {
+    if (released || !server.listening) {
+      throw new Error("Isolated E2E suite ownership was lost");
+    }
+    const observed = await probe(lockPort);
     if (
-      released ||
-      !(await applicationLockIsOwnedBy(lockPath, lock.ownerToken))
+      observed?.checkoutIdentity !== announcement.checkoutIdentity ||
+      observed.ownerToken !== announcement.ownerToken
     ) {
       throw new Error("Isolated E2E suite ownership was lost");
     }
   }
 
   return {
-    lockPath,
-    ownerToken: lock.ownerToken,
+    lockPort,
+    ownerToken: announcement.ownerToken,
     runtimeRoot,
     assertOwned,
     async resetRuntime() {
@@ -166,17 +202,9 @@ function createOwnership(
     release() {
       releasePromise ??= (async () => {
         if (released) return;
-        if (
-          !(await releaseApplicationLockAndRemoveOwnedQuarantine(
-            lockPath,
-            lock.ownerToken,
-          ))
-        ) {
-          throw new Error(
-            "Isolated E2E suite ownership was lost before release",
-          );
-        }
+        await assertOwned();
         released = true;
+        await close(server);
       })();
       return releasePromise;
     },
@@ -187,44 +215,48 @@ export async function acquireE2ESuiteOwnership(
   checkoutRoot = process.cwd(),
   options: E2ESuiteOwnershipOptions = {},
 ): Promise<E2ESuiteOwnership> {
-  const lockPath = e2eSuiteLockPath(checkoutRoot, options.lockRoot);
-  try {
-    const lock = await acquireApplicationLock(
-      lockPath,
-      options.processId ?? process.pid,
-    );
-    try {
-      await garbageCollectStaleE2ETombstones(lockPath, lock.ownerToken);
-      return createOwnership(checkoutRoot, lockPath, lock);
-    } catch (error) {
-      await releaseApplicationLockAndRemoveOwnedQuarantine(
-        lockPath,
-        lock.ownerToken,
-      );
-      throw error;
-    }
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      error.message === "Application is already running"
-    ) {
-      throw new Error("An isolated E2E suite is already running");
-    }
-    throw error;
+  const identity = checkoutIdentity(checkoutRoot);
+  const announcement: LockAnnouncement = {
+    version: 1,
+    checkoutIdentity: identity,
+    ownerToken: randomBytes(24).toString("hex"),
+  };
+  const candidatePorts = options.candidatePorts ?? e2eSuiteLockCandidatePorts(checkoutRoot);
+  if (candidatePorts.length === 0 || candidatePorts.some((port) => !validPort(port))) {
+    throw new Error("Invalid isolated E2E lock port candidates");
   }
+
+  for (const port of candidatePorts) {
+    const server = net.createServer();
+    announce(server, announcement);
+    try {
+      await listen(server, port);
+      return createOwnership(checkoutRoot, server, announcement, port);
+    } catch (error) {
+      server.removeAllListeners();
+      await close(server).catch(() => undefined);
+      if (!hasErrorCode(error, "EADDRINUSE")) throw error;
+      const observed = await probe(port);
+      if (observed?.checkoutIdentity === identity) {
+        throw new Error("An isolated E2E suite is already running");
+      }
+    }
+  }
+
+  throw new Error("No localhost port is available for isolated E2E ownership");
 }
 
 export async function assertE2ESuiteOwnership(
   checkoutRoot: string,
   ownerToken: string | undefined,
-  lockRoot?: string,
+  lockPort: number | string | undefined,
 ): Promise<void> {
+  const parsedPort = typeof lockPort === "string" ? Number(lockPort) : lockPort;
+  const observed = validPort(parsedPort) ? await probe(parsedPort) : undefined;
   if (
     !ownerToken ||
-    !(await applicationLockIsOwnedBy(
-      e2eSuiteLockPath(checkoutRoot, lockRoot),
-      ownerToken,
-    ))
+    observed?.checkoutIdentity !== checkoutIdentity(checkoutRoot) ||
+    observed.ownerToken !== ownerToken
   ) {
     throw new Error("Isolated E2E server requires active suite ownership");
   }

@@ -1,7 +1,12 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-
-export const e2eProcessMarkerEnvironmentVariable =
-  "WECHAT_PUBLISHER_E2E_PROCESS_MARKER";
+import {
+  e2eProcessRegistryEnvironmentVariable,
+  readRegisteredE2EProcesses,
+} from "./process-registry";
+import {
+  e2eSuiteLockPortEnvironmentVariable,
+  e2eSuiteTokenEnvironmentVariable,
+} from "./suite-ownership";
 
 const managedSignals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 export type ManagedSignal = (typeof managedSignals)[number];
@@ -29,7 +34,6 @@ type ProcessRecord = {
   parentPid: number;
   processGroupId: number;
   state: string;
-  command: string;
 };
 
 type ManagedProcessTree = {
@@ -62,23 +66,21 @@ function processRecords(): ProcessRecord[] {
   if (process.platform === "win32") return [];
   const result = spawnSync(
     "ps",
-    ["eww", "-axo", "pid=,ppid=,pgid=,stat=,command="],
+    ["-axo", "pid=,ppid=,pgid=,stat="],
     { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
   );
   if (result.status !== 0) return [];
   return result.stdout
     .split("\n")
     .map((line): ProcessRecord | undefined => {
-      const match = line.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/);
+      const match = line.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s*$/);
       if (!match) return undefined;
-      const [, pidValue, parentPidValue, processGroupIdValue, state, command] =
-        match;
+      const [, pidValue, parentPidValue, processGroupIdValue, state] = match;
       return {
         pid: Number(pidValue),
         parentPid: Number(parentPidValue),
         processGroupId: Number(processGroupIdValue),
         state,
-        command,
       };
     })
     .filter((record): record is ProcessRecord => Boolean(record))
@@ -91,21 +93,6 @@ function processRecords(): ProcessRecord[] {
         Number.isSafeInteger(processGroupId) &&
         processGroupId > 0,
     );
-}
-
-function escapeRegularExpression(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-export function processCommandHasExactEnvironmentMarker(
-  command: string,
-  marker: string,
-): boolean {
-  if (!marker) return false;
-  const token = `${e2eProcessMarkerEnvironmentVariable}=${marker}`;
-  return new RegExp(`(?:^|\\s)${escapeRegularExpression(token)}(?:\\s|$)`).test(
-    command,
-  );
 }
 
 function parentProcessId(pid: number): number | undefined {
@@ -188,7 +175,8 @@ export function createTerminationController(options: {
 
 function createManagedProcessTree(
   child: ChildProcess,
-  processMarker: string,
+  registryDirectory: string,
+  suiteToken: string,
 ): ManagedProcessTree {
   const knownProcessIds = new Set<number>();
   const knownProcessGroupIds = new Set<number>();
@@ -197,13 +185,12 @@ function createManagedProcessTree(
 
   function refresh(records = processRecords()) {
     if (process.platform === "win32" || !rootProcessId) return;
-    for (const record of records) {
-      if (
-        processCommandHasExactEnvironmentMarker(record.command, processMarker)
-      ) {
-        knownProcessIds.add(record.pid);
-        knownProcessGroupIds.add(record.processGroupId);
-      }
+    for (const registered of readRegisteredE2EProcesses(
+      registryDirectory,
+      suiteToken,
+    )) {
+      knownProcessIds.add(registered.pid);
+      knownProcessGroupIds.add(registered.processGroupId);
     }
     let changed = true;
     while (changed) {
@@ -228,7 +215,7 @@ function createManagedProcessTree(
   }
 
   refresh();
-  const tracker = setInterval(refresh, 250);
+  const tracker = setInterval(refresh, 100);
 
   return {
     signal(signal) {
@@ -257,11 +244,7 @@ function createManagedProcessTree(
       refresh(records);
       return records.some(
         (record) =>
-          (processCommandHasExactEnvironmentMarker(
-            record.command,
-            processMarker,
-          ) ||
-            knownProcessIds.has(record.pid) ||
+          (knownProcessIds.has(record.pid) ||
             knownProcessGroupIds.has(record.processGroupId)) &&
           !record.state.startsWith("Z"),
       );
@@ -314,9 +297,12 @@ export async function runManagedChild(
 ): Promise<ManagedChildResult> {
   const shutdownGraceMs = options.shutdownGraceMs ?? 15_000;
   const forceKillGraceMs = options.forceKillGraceMs ?? 2_000;
-  const processMarker = options.environment[e2eProcessMarkerEnvironmentVariable];
-  if (!processMarker) {
-    throw new Error("Managed E2E child requires a process marker");
+  const registryDirectory =
+    options.environment[e2eProcessRegistryEnvironmentVariable];
+  const suiteToken = options.environment[e2eSuiteTokenEnvironmentVariable];
+  const lockPort = options.environment[e2eSuiteLockPortEnvironmentVariable];
+  if (!registryDirectory || !suiteToken || !lockPort) {
+    throw new Error("Managed E2E child requires a cooperative process registry");
   }
   const child = spawn(childCommand.command, childCommand.arguments, {
     cwd: options.cwd,
@@ -324,11 +310,13 @@ export async function runManagedChild(
     env: {
       ...options.environment,
       ...childCommand.environment,
-      [e2eProcessMarkerEnvironmentVariable]: processMarker,
+      [e2eProcessRegistryEnvironmentVariable]: registryDirectory,
+      [e2eSuiteTokenEnvironmentVariable]: suiteToken,
+      [e2eSuiteLockPortEnvironmentVariable]: lockPort,
     },
     stdio: "inherit",
   });
-  const tree = createManagedProcessTree(child, processMarker);
+  const tree = createManagedProcessTree(child, registryDirectory, suiteToken);
   const exit = new Promise<ManagedChildResult>((resolve, reject) => {
     child.once("error", reject);
     child.once("exit", (code, signal) => {

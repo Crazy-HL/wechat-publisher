@@ -1,4 +1,3 @@
-import { randomBytes } from "node:crypto";
 import { readFile, rm, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
@@ -7,14 +6,18 @@ import { validatePlaywrightArguments } from "./cli-policy";
 import { watchDependencyMutations } from "./dependency-audit";
 import {
   createTerminationController,
-  e2eProcessMarkerEnvironmentVariable,
   runManagedChild,
   type ManagedChildCommand,
   type ManagedChildResult,
   type ManagedSignal,
 } from "./process-lifecycle";
 import {
+  createE2EProcessRegistry,
+  e2eProcessRegistryEnvironmentVariable,
+} from "./process-registry";
+import {
   acquireE2ESuiteOwnership,
+  e2eSuiteLockPortEnvironmentVariable,
   e2eSuiteTokenEnvironmentVariable,
   type E2ESuiteOwnership,
 } from "./suite-ownership";
@@ -30,7 +33,7 @@ export type E2ECheckoutState = {
 
 export type E2ESuiteRunOptions = {
   childCommand?: ManagedChildCommand;
-  lockRoot?: string;
+  candidatePorts?: number[];
   parentProcessIds?: number[];
   parentPollIntervalMs?: number;
   shutdownGraceMs?: number;
@@ -137,13 +140,14 @@ function defaultPlaywrightCommand(arguments_: string[]): ManagedChildCommand {
 }
 
 function sanitizedEnvironment(
-  ownerToken: string,
-  processMarker: string,
+  ownership: E2ESuiteOwnership,
+  registryDirectory: string,
 ): NodeJS.ProcessEnv {
   const environment = { ...process.env };
   for (const name of Object.keys(environment)) {
     if (
       name === "NO_COLOR" ||
+      name === "WECHAT_PUBLISHER_E2E_PROCESS_MARKER" ||
       name === "PLAYWRIGHT_HTML_OPEN" ||
       name === "PLAYWRIGHT_HTML_REPORT" ||
       name === "PLAYWRIGHT_LAST_RUN_OUTPUT_FILE" ||
@@ -158,8 +162,9 @@ function sanitizedEnvironment(
       delete environment[name];
     }
   }
-  environment[e2eSuiteTokenEnvironmentVariable] = ownerToken;
-  environment[e2eProcessMarkerEnvironmentVariable] = processMarker;
+  environment[e2eSuiteTokenEnvironmentVariable] = ownership.ownerToken;
+  environment[e2eSuiteLockPortEnvironmentVariable] = String(ownership.lockPort);
+  environment[e2eProcessRegistryEnvironmentVariable] = registryDirectory;
   return environment;
 }
 
@@ -211,6 +216,7 @@ export async function runAuditedE2ESuite(
   });
   let ownership;
   let before: E2ECheckoutState | undefined;
+  let registryDirectory: string | undefined;
   let dependencyAudit;
   let result: ManagedChildResult | undefined;
   let ownsSuiteOutputs = false;
@@ -219,9 +225,13 @@ export async function runAuditedE2ESuite(
 
   try {
     ownership = await acquireE2ESuiteOwnership(checkoutRoot, {
-      lockRoot: options.lockRoot,
+      candidatePorts: options.candidatePorts,
     });
     await ownership.resetRuntime();
+    registryDirectory = await createE2EProcessRegistry(
+      ownership.runtimeRoot,
+      ownership.ownerToken,
+    );
     before = await captureE2ECheckoutState(checkoutRoot);
     await assertSuiteOutputPathsAvailable(checkoutRoot);
     ownsSuiteOutputs = true;
@@ -233,10 +243,7 @@ export async function runAuditedE2ESuite(
       controller,
       {
         cwd: checkoutRoot,
-        environment: sanitizedEnvironment(
-          ownership.ownerToken,
-          randomBytes(24).toString("hex"),
-        ),
+        environment: sanitizedEnvironment(ownership, registryDirectory),
         shutdownGraceMs: options.shutdownGraceMs,
         forceKillGraceMs: options.forceKillGraceMs,
       },

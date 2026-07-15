@@ -3,8 +3,10 @@ import { relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runApplication } from "../../scripts/run-app";
 import { prepareIsolatedE2EProject } from "./project-root";
+import { registerCurrentE2EProcessFromEnvironment } from "./process-registry";
 import {
   assertE2ESuiteOwnership,
+  e2eSuiteLockPortEnvironmentVariable,
   e2eSuiteTokenEnvironmentVariable,
 } from "./suite-ownership";
 import { e2eRuntimePaths, type E2EProjectName } from "./runtime";
@@ -18,6 +20,18 @@ function parseProjectName(value: string | undefined): E2EProjectName {
   );
 }
 
+export async function runRegisteredE2EWebServer<T>(
+  serve: () => Promise<T>,
+  register = registerCurrentE2EProcessFromEnvironment,
+): Promise<T> {
+  const registration = register();
+  try {
+    return await serve();
+  } finally {
+    registration.unregister();
+  }
+}
+
 export async function runIsolatedE2EServer(
   projectName: E2EProjectName,
 ): Promise<number> {
@@ -26,25 +40,28 @@ export async function runIsolatedE2EServer(
   await assertE2ESuiteOwnership(
     checkoutRoot,
     process.env[e2eSuiteTokenEnvironmentVariable],
+    process.env[e2eSuiteLockPortEnvironmentVariable],
   );
-  await mkdir(runtime.rootDirectory, { recursive: true });
-  await prepareIsolatedE2EProject(runtime, checkoutRoot);
-  await writeFile(runtime.ownerMarkerPath, runtime.ownerMarker, "utf8");
+  return await runRegisteredE2EWebServer(async () => {
+    await mkdir(runtime.rootDirectory, { recursive: true });
+    await prepareIsolatedE2EProject(runtime, checkoutRoot);
+    await writeFile(runtime.ownerMarkerPath, runtime.ownerMarker, "utf8");
 
-  process.env.WECHAT_PUBLISHER_DATA_DIR = runtime.dataDirectory;
-  process.env.WECHAT_PUBLISHER_NEXT_PROJECT_ROOT = checkoutRoot;
-  process.env.WECHAT_PUBLISHER_NEXT_DIST_DIR = relative(
-    runtime.appDirectory,
-    runtime.nextDirectory,
-  );
-  process.env.PORT = String(runtime.port);
-  process.chdir(runtime.appDirectory);
+    process.env.WECHAT_PUBLISHER_DATA_DIR = runtime.dataDirectory;
+    process.env.WECHAT_PUBLISHER_NEXT_PROJECT_ROOT = checkoutRoot;
+    process.env.WECHAT_PUBLISHER_NEXT_DIST_DIR = relative(
+      runtime.appDirectory,
+      runtime.nextDirectory,
+    );
+    process.env.PORT = String(runtime.port);
+    process.chdir(runtime.appDirectory);
 
-  try {
-    return await runApplication("dev");
-  } finally {
-    process.chdir(checkoutRoot);
-  }
+    try {
+      return await runApplication("dev");
+    } finally {
+      process.chdir(checkoutRoot);
+    }
+  });
 }
 
 async function main() {

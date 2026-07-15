@@ -32,9 +32,7 @@ describe("isolated E2E project root", () => {
     await writeFile(join(checkout, "public", "asset.txt"), "asset\n");
 
     const runtime = e2eRuntimePaths("settings", checkout);
-    const ownership = await acquireE2ESuiteOwnership(checkout, {
-      lockRoot: join(checkout, "locks"),
-    });
+    const ownership = await acquireE2ESuiteOwnership(checkout);
     cleanups.push(() => ownership.release());
     cleanups.push(() => ownership.resetRuntime());
     await prepareIsolatedE2EProject(runtime, checkout);
