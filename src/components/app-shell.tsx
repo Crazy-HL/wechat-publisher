@@ -17,7 +17,7 @@ export function AppShell({ children, activePath }: AppShellProps) {
         <Link className="brand" href="/"><span className="brand-mark">文</span><span>文流</span></Link>
         {groups.map((group) => <nav key={group.label} aria-label={group.label}>
           <p className="nav-label">{group.label}</p>
-          {group.items.map(([label, href]) => <Link key={href} className={activePath === href ? "nav-link active" : "nav-link"} href={href}>{label}</Link>)}
+          {group.items.map(([label, href]) => <Link key={href} aria-current={activePath === href ? "page" : undefined} className={activePath === href ? "nav-link active" : "nav-link"} href={href}>{label}</Link>)}
         </nav>)}
       </aside>
       <main className="workspace">{children}</main>
