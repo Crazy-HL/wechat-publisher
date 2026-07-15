@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   testImageProvider,
   testTextProvider,
@@ -10,6 +10,10 @@ function jsonResponse(value: unknown, status = 200) {
     headers: { "content-type": "application/json" },
   });
 }
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe("provider connection probes", () => {
   it("tests a text provider with a minimal structured-output request", async () => {
@@ -137,11 +141,64 @@ describe("provider connection probes", () => {
     });
   });
 
+  it("validates standard base64 metadata without calling decoder globals", async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(jsonResponse({ data: [{ b64_json: "aW1hZ2U=" }] }));
+    const atobSpy = vi.spyOn(globalThis, "atob").mockImplementation(() => {
+      throw new Error("base64 decoding is forbidden");
+    });
+    const bufferFromSpy = vi.spyOn(Buffer, "from");
+
+    await expect(
+      testImageProvider(
+        {
+          baseUrl: "https://images.example.test/v1",
+          apiKey: "image-secret",
+          model: "image-model",
+          timeoutMs: 5000,
+        },
+        fetchImpl,
+      ),
+    ).resolves.toEqual({ ok: true, model: "image-model" });
+    expect(atobSpy).not.toHaveBeenCalled();
+    expect(bufferFromSpy).not.toHaveBeenCalled();
+  });
+
+  it("rejects base64 response metadata larger than 16 MiB", async () => {
+    const oversizedBase64 = "A".repeat(16 * 1024 * 1024 + 4);
+    const fetchImpl = vi.fn().mockResolvedValue(
+      jsonResponse({ data: [{ b64_json: oversizedBase64 }] }),
+    );
+
+    await expect(
+      testImageProvider(
+        {
+          baseUrl: "https://images.example.test/v1",
+          apiKey: "image-secret",
+          model: "image-model",
+          timeoutMs: 5000,
+        },
+        fetchImpl,
+      ),
+    ).resolves.toEqual({
+      ok: false,
+      code: "INVALID_RESPONSE",
+      message: "Image provider connection failed",
+    });
+  });
+
   it.each([
     { data: [{ url: "" }] },
     { data: [{ url: "not-a-valid-url" }] },
     { data: [{ b64_json: "" }] },
     { data: [{ b64_json: "%%%not-base64%%%" }] },
+    { data: [{ b64_json: "A===" }] },
+    { data: [{ b64_json: "AAA==" }] },
+    { data: [{ b64_json: "AA=A" }] },
+    { data: [{ b64_json: "=AAA" }] },
+    { data: [{ b64_json: "AAA" }] },
+    { data: [{ b64_json: "YW Jj" }] },
   ])("rejects empty or malformed image response metadata", async (payload) => {
     const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(payload));
 

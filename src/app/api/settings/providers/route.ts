@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createServerAuthContext } from "@/modules/auth/server-context";
 import { createMachineSettingsService } from "@/modules/settings/bootstrap";
+import type { SettingsService } from "@/modules/settings/service";
 import {
   imageProviderPublicSettingsSchema,
   imageProviderSettingsSchema,
@@ -49,28 +50,42 @@ function publicImageSettings(settings: unknown, hasApiKey: boolean) {
       };
 }
 
-async function loadSettings() {
+async function createProviderSettingsService() {
   const { database } = await createServerAuthContext();
-  const service = await createMachineSettingsService(
-    database,
-    config.machineKeyPath,
-  );
-  const [text, textSecret, image, imageSecret] = await Promise.all([
-    service.getJson<unknown>(textNamespace, settingsKey),
-    service.getSecret(textNamespace, apiKey),
-    service.getJson<unknown>(imageNamespace, settingsKey),
-    service.getSecret(imageNamespace, apiKey),
-  ]);
-  return {
-    service,
-    text: publicTextSettings(text, textSecret !== null),
-    image: publicImageSettings(image, imageSecret !== null),
-  };
+  return createMachineSettingsService(database, config.machineKeyPath);
+}
+
+async function loadTextSettings(service: SettingsService) {
+  try {
+    const [settings, secret] = await Promise.all([
+      service.getJson<unknown>(textNamespace, settingsKey),
+      service.getSecret(textNamespace, apiKey),
+    ]);
+    return publicTextSettings(settings, secret !== null);
+  } catch {
+    return null;
+  }
+}
+
+async function loadImageSettings(service: SettingsService) {
+  try {
+    const [settings, secret] = await Promise.all([
+      service.getJson<unknown>(imageNamespace, settingsKey),
+      service.getSecret(imageNamespace, apiKey),
+    ]);
+    return publicImageSettings(settings, secret !== null);
+  } catch {
+    return null;
+  }
 }
 
 export async function GET() {
   try {
-    const { text, image } = await loadSettings();
+    const service = await createProviderSettingsService();
+    const [text, image] = await Promise.all([
+      loadTextSettings(service),
+      loadImageSettings(service),
+    ]);
     return NextResponse.json({ text, image });
   } catch {
     return NextResponse.json(
@@ -83,7 +98,7 @@ export async function GET() {
 export async function PUT(request: Request) {
   try {
     const input = providerInputSchema.parse(await request.json());
-    const { service } = await loadSettings();
+    const service = await createProviderSettingsService();
     const namespace = input.kind === "text" ? textNamespace : imageNamespace;
     const storedApiKey =
       input.settings.apiKey ?? (await service.getSecret(namespace, apiKey));

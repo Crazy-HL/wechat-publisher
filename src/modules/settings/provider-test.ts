@@ -24,7 +24,40 @@ type FetchImplementation = (
 ) => Promise<Response>;
 
 const imageUrlMetadataSchema = z.string().min(1).pipe(z.url());
-const imageBase64MetadataSchema = z.string().min(1).pipe(z.base64());
+const maxImageBase64MetadataLength = 16 * 1024 * 1024;
+
+function isBase64AlphabetCode(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 43 ||
+    code === 47
+  );
+}
+
+function isStandardBase64Metadata(value: unknown): value is string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > maxImageBase64MetadataLength ||
+    value.length % 4 !== 0
+  ) {
+    return false;
+  }
+
+  const padding = value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0;
+  const payloadLength = value.length - padding;
+  if (payloadLength === 0) {
+    return false;
+  }
+  for (let index = 0; index < payloadLength; index += 1) {
+    if (!isBase64AlphabetCode(value.charCodeAt(index))) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function endpoint(baseUrl: string, path: string): string {
   return `${baseUrl.replace(/\/+$/, "")}${path}`;
@@ -155,7 +188,7 @@ export async function testImageProvider(
     if (
       !image ||
       (!imageUrlMetadataSchema.safeParse(image.url).success &&
-        !imageBase64MetadataSchema.safeParse(image.b64_json).success)
+        !isStandardBase64Metadata(image.b64_json))
     ) {
       return failed("Image", "INVALID_RESPONSE");
     }

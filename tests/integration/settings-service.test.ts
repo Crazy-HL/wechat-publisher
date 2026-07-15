@@ -197,6 +197,229 @@ describe("provider settings routes", () => {
     vi.doUnmock("@/modules/settings/bootstrap");
   });
 
+  it("returns healthy text settings when encrypted image metadata is schema-invalid", async () => {
+    const { database, cleanup } = createTestDatabase();
+    cleanups.push(() => {
+      cleanup();
+    });
+    const service = createSettingsService(
+      database,
+      new Uint8Array(32).fill(10),
+    );
+    await service.setJson("ai.text", "settings", {
+      baseUrl: "https://text.example.test/v1",
+      model: "text-model",
+      temperature: 0.3,
+      maxOutputTokens: 1400,
+      timeoutMs: 5000,
+    });
+    await service.setSecret("ai.text", "apiKey", "text-secret");
+    await service.setJson("ai.image", "settings", {
+      baseUrl: "https://image.example.test/v1",
+      model: "image-model",
+      size: "256x256",
+      quality: "standard",
+      timeoutMs: 10,
+    });
+    await service.setSecret("ai.image", "apiKey", "image-secret");
+    vi.resetModules();
+    vi.doMock("@/modules/auth/server-context", () => ({
+      createServerAuthContext: vi.fn().mockResolvedValue({ database }),
+    }));
+    vi.doMock("@/modules/settings/bootstrap", () => ({
+      createMachineSettingsService: vi.fn().mockResolvedValue(service),
+    }));
+
+    const { GET } = await import("@/app/api/settings/providers/route");
+    const response = await GET();
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({
+      text: {
+        baseUrl: "https://text.example.test/v1",
+        model: "text-model",
+        temperature: 0.3,
+        maxOutputTokens: 1400,
+        timeoutMs: 5000,
+        hasApiKey: true,
+      },
+      image: null,
+    });
+  });
+
+  it("returns healthy image settings when the encrypted text envelope is corrupt", async () => {
+    const { database, sqlite, cleanup } = createTestDatabase();
+    cleanups.push(() => {
+      cleanup();
+    });
+    const service = createSettingsService(
+      database,
+      new Uint8Array(32).fill(11),
+    );
+    await service.setJson("ai.text", "settings", {
+      baseUrl: "https://text.example.test/v1",
+      model: "text-model",
+      temperature: 0.3,
+      maxOutputTokens: 1400,
+      timeoutMs: 5000,
+    });
+    await service.setSecret("ai.text", "apiKey", "text-secret");
+    sqlite
+      .prepare(
+        "update encrypted_settings set encrypted_value=? where namespace=? and key=?",
+      )
+      .run("corrupt-text-envelope", "ai.text", "settings");
+    await service.setJson("ai.image", "settings", {
+      baseUrl: "https://image.example.test/v1",
+      model: "image-model",
+      size: "256x256",
+      quality: "standard",
+      timeoutMs: 8000,
+    });
+    await service.setSecret("ai.image", "apiKey", "image-secret");
+    vi.resetModules();
+    vi.doMock("@/modules/auth/server-context", () => ({
+      createServerAuthContext: vi.fn().mockResolvedValue({ database }),
+    }));
+    vi.doMock("@/modules/settings/bootstrap", () => ({
+      createMachineSettingsService: vi.fn().mockResolvedValue(service),
+    }));
+
+    const { GET } = await import("@/app/api/settings/providers/route");
+    const response = await GET();
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({
+      text: null,
+      image: {
+        baseUrl: "https://image.example.test/v1",
+        model: "image-model",
+        size: "256x256",
+        quality: "standard",
+        timeoutMs: 8000,
+        hasApiKey: true,
+      },
+    });
+  });
+
+  it("saves text settings without reading corrupt image metadata", async () => {
+    const { database, sqlite, cleanup } = createTestDatabase();
+    cleanups.push(() => {
+      cleanup();
+    });
+    const service = createSettingsService(
+      database,
+      new Uint8Array(32).fill(12),
+    );
+    await service.setSecret("ai.text", "apiKey", "stored-text-secret");
+    await service.setJson("ai.image", "settings", {
+      baseUrl: "https://image.example.test/v1",
+      model: "image-model",
+      size: "256x256",
+      quality: "standard",
+      timeoutMs: 8000,
+    });
+    sqlite
+      .prepare(
+        "update encrypted_settings set encrypted_value=? where namespace=? and key=?",
+      )
+      .run("corrupt-image-envelope", "ai.image", "settings");
+    vi.resetModules();
+    vi.doMock("@/modules/auth/server-context", () => ({
+      createServerAuthContext: vi.fn().mockResolvedValue({ database }),
+    }));
+    vi.doMock("@/modules/settings/bootstrap", () => ({
+      createMachineSettingsService: vi.fn().mockResolvedValue(service),
+    }));
+
+    const { PUT } = await import("@/app/api/settings/providers/route");
+    const response = await PUT(
+      new Request("http://localhost/api/settings/providers", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "text",
+          settings: {
+            baseUrl: "https://new-text.example.test/v1",
+            apiKey: "",
+            model: "new-text-model",
+            temperature: 0.4,
+            maxOutputTokens: 1600,
+            timeoutMs: 6000,
+          },
+        }),
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    await expect(service.getJson("ai.text", "settings")).resolves.toEqual({
+      baseUrl: "https://new-text.example.test/v1",
+      model: "new-text-model",
+      temperature: 0.4,
+      maxOutputTokens: 1600,
+      timeoutMs: 6000,
+    });
+  });
+
+  it("repairs the selected provider by overwriting its corrupt encrypted metadata", async () => {
+    const { database, sqlite, cleanup } = createTestDatabase();
+    cleanups.push(() => {
+      cleanup();
+    });
+    const service = createSettingsService(
+      database,
+      new Uint8Array(32).fill(13),
+    );
+    await service.setSecret("ai.image", "apiKey", "stored-image-secret");
+    await service.setJson("ai.image", "settings", {
+      baseUrl: "https://old-image.example.test/v1",
+      model: "old-image-model",
+      size: "256x256",
+      quality: "standard",
+      timeoutMs: 8000,
+    });
+    sqlite
+      .prepare(
+        "update encrypted_settings set encrypted_value=? where namespace=? and key=?",
+      )
+      .run("corrupt-image-envelope", "ai.image", "settings");
+    vi.resetModules();
+    vi.doMock("@/modules/auth/server-context", () => ({
+      createServerAuthContext: vi.fn().mockResolvedValue({ database }),
+    }));
+    vi.doMock("@/modules/settings/bootstrap", () => ({
+      createMachineSettingsService: vi.fn().mockResolvedValue(service),
+    }));
+
+    const { PUT } = await import("@/app/api/settings/providers/route");
+    const response = await PUT(
+      new Request("http://localhost/api/settings/providers", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "image",
+          settings: {
+            baseUrl: "https://new-image.example.test/v1",
+            apiKey: "",
+            model: "new-image-model",
+            size: "512x512",
+            quality: "high",
+            timeoutMs: 9000,
+          },
+        }),
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    await expect(service.getJson("ai.image", "settings")).resolves.toEqual({
+      baseUrl: "https://new-image.example.test/v1",
+      model: "new-image-model",
+      size: "512x512",
+      quality: "high",
+      timeoutMs: 9000,
+    });
+  });
+
   it("treats an explicit blank save API key as absent and preserves the stored key", async () => {
     const database = { marker: "database" };
     const service = {
@@ -298,6 +521,81 @@ describe("provider settings routes", () => {
     expect(body).toMatchObject({
       kind: "text",
       settings: { hasApiKey: true, model: "text-model" },
+    });
+  });
+
+  it("tests image settings without reading corrupt text provider metadata", async () => {
+    const { database, sqlite, cleanup } = createTestDatabase();
+    cleanups.push(() => {
+      cleanup();
+    });
+    const service = createSettingsService(
+      database,
+      new Uint8Array(32).fill(14),
+    );
+    await service.setJson("ai.text", "settings", {
+      baseUrl: "https://text.example.test/v1",
+      model: "text-model",
+      temperature: 0.3,
+      maxOutputTokens: 1400,
+      timeoutMs: 5000,
+    });
+    sqlite
+      .prepare(
+        "update encrypted_settings set encrypted_value=? where namespace=? and key=?",
+      )
+      .run("corrupt-text-envelope", "ai.text", "settings");
+    await service.setSecret("ai.image", "apiKey", "stored-image-secret");
+    const testImageProvider = vi
+      .fn()
+      .mockResolvedValue({ ok: true, model: "image-model" });
+    vi.resetModules();
+    vi.doMock("@/modules/auth/server-context", () => ({
+      createServerAuthContext: vi.fn().mockResolvedValue({ database }),
+    }));
+    vi.doMock("@/modules/settings/bootstrap", () => ({
+      createMachineSettingsService: vi.fn().mockResolvedValue(service),
+    }));
+    vi.doMock("@/modules/settings/provider-test", async () => {
+      const actual = await vi.importActual<
+        typeof import("@/modules/settings/provider-test")
+      >("@/modules/settings/provider-test");
+      return { ...actual, testImageProvider };
+    });
+
+    const { POST } = await import(
+      "@/app/api/settings/providers/test/route"
+    );
+    const response = await POST(
+      new Request("http://localhost/api/settings/providers/test", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "image",
+          settings: {
+            baseUrl: "https://image.example.test/v1",
+            apiKey: "",
+            model: "image-model",
+            size: "256x256",
+            quality: "standard",
+            timeoutMs: 5000,
+          },
+        }),
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({
+      ok: true,
+      model: "image-model",
+    });
+    expect(testImageProvider).toHaveBeenCalledWith({
+      baseUrl: "https://image.example.test/v1",
+      apiKey: "stored-image-secret",
+      model: "image-model",
+      size: "256x256",
+      quality: "standard",
+      timeoutMs: 5000,
     });
   });
 
