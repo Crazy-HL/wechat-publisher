@@ -1,0 +1,21 @@
+@import "tailwindcss";
+:root { --paper:#fff9f1; --surface:#fffdf9; --sidebar:#f0dfc7; --accent:#ee7246; --ink:#4b3526; --muted:#876b57; --line:#eadac7; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--paper); color:var(--ink); font-family:ui-sans-serif,system-ui,sans-serif; }
+a { color:inherit; text-decoration:none; }
+.app-shell { min-height:100vh; display:grid; grid-template-columns:220px 1fr; }
+.sidebar { background:var(--sidebar); padding:24px 16px; }
+.brand { display:flex; align-items:center; gap:10px; font-weight:800; margin-bottom:24px; }
+.brand-mark { width:32px; height:32px; border-radius:10px; display:grid; place-items:center; background:var(--accent); color:white; }
+.nav-label { margin:18px 10px 6px; color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.12em; }
+.nav-link { display:block; padding:9px 10px; border-radius:9px; font-size:14px; }
+.nav-link.active { background:var(--paper); color:#b64a29; font-weight:700; }
+.workspace { padding:28px; }
+.dashboard { max-width:960px; margin:0 auto; }
+.dashboard-kicker { margin:0 0 8px; color:var(--accent); font-size:12px; font-weight:800; letter-spacing:.14em; }
+.dashboard-title { margin:0; font-size:32px; letter-spacing:-.03em; }
+.dashboard-intro { margin:10px 0 28px; color:var(--muted); line-height:1.7; }
+.empty-state { min-height:320px; display:grid; place-items:center; padding:48px; border:1px solid var(--line); border-radius:18px; background:var(--surface); text-align:center; }
+.empty-state-mark { width:48px; height:48px; margin:0 auto 18px; display:grid; place-items:center; border-radius:16px; background:#f9e4d8; color:#b64a29; font-weight:800; }
+.empty-state h2 { margin:0; font-size:20px; }
+.empty-state p { max-width:440px; margin:10px auto 0; color:var(--muted); line-height:1.7; }

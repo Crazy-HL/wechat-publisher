@@ -3,12 +3,16 @@ node_modules/
 .next/
 dist/
 coverage/
+*.tsbuildinfo
 .env
 .env.*
 !.env.example
 *.db
 *.db-shm
 *.db-wal
-playwright-profile/
 
 .worktrees/
+
+# Local WeChat Publisher runtime state
+data/
+playwright-profile/
