@@ -19,6 +19,7 @@ import {
   releaseApplicationLock,
   type ApplicationLockOwner,
 } from "@/modules/auth/application-lock";
+import * as applicationLockModule from "@/modules/auth/application-lock";
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -34,25 +35,47 @@ async function createLockPath(): Promise<string> {
   return join(directory, "application.lock");
 }
 
-async function exitedProcessId(): Promise<number> {
-  const child = spawn(process.execPath, ["-e", "process.exit(0)"], {
-    stdio: "ignore",
-  });
-  await once(child, "exit");
-  if (!child.pid) {
+async function exitedProcess(): Promise<{
+  pid: number;
+  processIdentity: string;
+}> {
+  const child = spawn(
+    process.execPath,
+    ["-e", "process.stdout.write('ready\\n'); setInterval(() => {}, 1000)"],
+    { stdio: ["ignore", "pipe", "ignore"] },
+  );
+  if (!child.pid || !child.stdout) {
+    child.kill();
     throw new Error("Test child did not start");
   }
-  return child.pid;
+  await once(child.stdout, "data");
+  const processIdentity = await readProcessIdentity(child.pid);
+  const pid = child.pid;
+  child.kill("SIGTERM");
+  await once(child, "exit");
+  return { pid, processIdentity };
 }
 
 async function writeOwner(
   path: string,
-  owner: ApplicationLockOwner,
+  owner: unknown,
 ): Promise<void> {
   await mkdir(path, { mode: 0o700 });
   await writeFile(join(path, "owner.json"), JSON.stringify(owner), {
     mode: 0o600,
   });
+}
+
+async function readProcessIdentity(pid: number): Promise<string> {
+  const readIdentity = (
+    applicationLockModule as typeof applicationLockModule & {
+      readApplicationProcessIdentity?: (pid: number) => Promise<string>;
+    }
+  ).readApplicationProcessIdentity;
+  if (!readIdentity) {
+    throw new Error("readApplicationProcessIdentity is not implemented");
+  }
+  return readIdentity(pid);
 }
 
 async function startChildOwnedLock(path: string) {
@@ -79,6 +102,82 @@ async function startChildOwnedLock(path: string) {
 }
 
 describe("application lock", () => {
+  it("records a stable process identity with every acquired owner", async () => {
+    const path = await createLockPath();
+    const lock = await acquireApplicationLock(path);
+    cleanups.push(() => lock.release());
+
+    const record = JSON.parse(
+      await readFile(join(path, "owner.json"), "utf8"),
+    ) as Record<string, unknown>;
+
+    expect(record).toEqual({
+      version: 2,
+      token: lock.ownerToken,
+      pid: process.pid,
+      processIdentity: await readProcessIdentity(process.pid),
+    });
+  });
+
+  it("recognizes a live owner only when PID and process identity both match", async () => {
+    const path = await createLockPath();
+    await writeOwner(path, {
+      version: 2,
+      token: "matching-live-owner",
+      pid: process.pid,
+      processIdentity: await readProcessIdentity(process.pid),
+    });
+
+    await expect(probeApplicationLock(path)).resolves.toBe(true);
+    await expect(acquireApplicationLock(path)).rejects.toThrow(
+      "Application is already running",
+    );
+  });
+
+  it("recovers when a live reused PID has a different process identity", async () => {
+    const path = await createLockPath();
+    await writeOwner(path, {
+      version: 2,
+      token: "reused-live-pid",
+      pid: process.pid,
+      processIdentity: "different-process-start-identity",
+    });
+
+    await expect(probeApplicationLock(path)).resolves.toBe(false);
+    const successor = await acquireApplicationLock(path);
+    cleanups.push(() => successor.release());
+    await expect(probeApplicationLock(path)).resolves.toBe(true);
+  });
+
+  it("does not trust a legacy PID-only owner record after upgrade", async () => {
+    const path = await createLockPath();
+    await writeOwner(path, {
+      version: 1,
+      token: "legacy-live-pid",
+      pid: process.pid,
+    });
+
+    await expect(probeApplicationLock(path)).resolves.toBe(false);
+    const successor = await acquireApplicationLock(path);
+    cleanups.push(() => successor.release());
+    await expect(probeApplicationLock(path)).resolves.toBe(true);
+  });
+
+  it("quarantines malformed process identity records and safely recovers", async () => {
+    const path = await createLockPath();
+    await writeOwner(path, {
+      version: 2,
+      token: "malformed-owner",
+      pid: process.pid,
+      processIdentity: "",
+    });
+
+    await expect(probeApplicationLock(path)).resolves.toBe(false);
+    const successor = await acquireApplicationLock(path);
+    cleanups.push(() => successor.release());
+    await expect(probeApplicationLock(path)).resolves.toBe(true);
+  });
+
   it("reports an acquired lock as active and prevents a second owner", async () => {
     const path = await createLockPath();
     const lock = await acquireApplicationLock(path);
@@ -109,10 +208,11 @@ describe("application lock", () => {
 
   it("does not let a delayed stale cleanup remove a successor", async () => {
     const path = await createLockPath();
+    const exited = await exitedProcess();
     const staleOwner: ApplicationLockOwner = {
-      version: 1,
+      version: 2,
       token: "stale-owner-token",
-      pid: await exitedProcessId(),
+      ...exited,
     };
     await writeOwner(path, staleOwner);
 
@@ -198,9 +298,10 @@ describe("application lock", () => {
       await readFile(join(path, "owner.json"), "utf8"),
     ) as ApplicationLockOwner;
     expect(record).toMatchObject({
-      version: 1,
+      version: 2,
       token: owners[0].value.ownerToken,
       pid: process.pid,
+      processIdentity: await readProcessIdentity(process.pid),
     });
   });
 });

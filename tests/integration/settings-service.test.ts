@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -336,7 +337,11 @@ describe("provider settings routes", () => {
     const response = await PUT(
       new Request("http://localhost/api/settings/providers", {
         method: "PUT",
-        headers: { "content-type": "application/json" },
+        headers: {
+          host: "localhost",
+          origin: "http://localhost",
+          "content-type": "application/json",
+        },
         body: JSON.stringify({
           kind: "text",
           settings: {
@@ -395,7 +400,11 @@ describe("provider settings routes", () => {
     const response = await PUT(
       new Request("http://localhost/api/settings/providers", {
         method: "PUT",
-        headers: { "content-type": "application/json" },
+        headers: {
+          host: "localhost",
+          origin: "http://localhost",
+          "content-type": "application/json",
+        },
         body: JSON.stringify({
           kind: "image",
           settings: {
@@ -440,7 +449,11 @@ describe("provider settings routes", () => {
     const response = await PUT(
       new Request("http://localhost/api/settings/providers", {
         method: "PUT",
-        headers: { "content-type": "application/json" },
+        headers: {
+          host: "localhost",
+          origin: "http://localhost",
+          "content-type": "application/json",
+        },
         body: JSON.stringify({
           kind: "text",
           settings: {
@@ -489,7 +502,11 @@ describe("provider settings routes", () => {
     const response = await PUT(
       new Request("http://localhost/api/settings/providers", {
         method: "PUT",
-        headers: { "content-type": "application/json" },
+        headers: {
+          host: "localhost",
+          origin: "http://localhost",
+          "content-type": "application/json",
+        },
         body: JSON.stringify({
           kind: "text",
           settings: {
@@ -569,7 +586,11 @@ describe("provider settings routes", () => {
     const response = await POST(
       new Request("http://localhost/api/settings/providers/test", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          host: "localhost",
+          origin: "http://localhost",
+          "content-type": "application/json",
+        },
         body: JSON.stringify({
           kind: "image",
           settings: {
@@ -633,7 +654,11 @@ describe("provider settings routes", () => {
     const response = await POST(
       new Request("http://localhost/api/settings/providers/test", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          host: "localhost",
+          origin: "http://localhost",
+          "content-type": "application/json",
+        },
         body: JSON.stringify({
           kind: "image",
           settings: {

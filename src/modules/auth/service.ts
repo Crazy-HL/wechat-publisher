@@ -8,7 +8,7 @@ import {
 import { loadOrCreateMachineKey } from "../security/machine-key";
 import { hashPassword, verifyPassword } from "./password";
 import { createAdminRepository } from "./repository";
-import { createSessionToken } from "./session";
+import { createSessionToken, verifySessionToken } from "./session";
 
 export type AuthOptions = {
   sessionSecret: Uint8Array;
@@ -24,6 +24,7 @@ export type AuthService = {
   hasAdmin(): Promise<boolean>;
   bootstrap(password: string): Promise<AuthResult>;
   login(password: string): Promise<AuthResult>;
+  verifySession(token: string): Promise<{ adminId: string }>;
   changePassword(current: string, next: string): Promise<void>;
 };
 
@@ -71,7 +72,7 @@ export function createAuthService(
 
       return {
         adminId,
-        token: await createSessionToken(adminId, options.sessionSecret),
+        token: await createSessionToken(adminId, 0, options.sessionSecret),
       };
     },
 
@@ -93,9 +94,22 @@ export function createAuthService(
         adminId: administrator.id,
         token: await createSessionToken(
           administrator.id,
+          administrator.sessionGeneration,
           options.sessionSecret,
         ),
       };
+    },
+
+    async verifySession(token: string) {
+      const session = await verifySessionToken(token, options.sessionSecret);
+      const administrator = await repository.getById(session.adminId);
+      if (
+        !administrator ||
+        administrator.sessionGeneration !== session.sessionGeneration
+      ) {
+        throw new Error("Invalid session");
+      }
+      return { adminId: session.adminId };
     },
 
     async changePassword(current: string, next: string) {

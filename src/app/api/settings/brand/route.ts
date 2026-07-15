@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createBrandService } from "@/modules/brand/service";
 import { brandProfileInputSchema } from "@/modules/brand/schema";
 import { createServerAuthContext } from "@/modules/auth/server-context";
+import { guardMutationRequest } from "@/modules/security/mutation-request";
 
 async function createApplicationBrandService() {
   const { database } = await createServerAuthContext();
@@ -23,6 +24,11 @@ export async function GET() {
 }
 
 export async function PUT(request: Request) {
+  const rejection = guardMutationRequest(request, { body: "json" });
+  if (rejection) {
+    return rejection;
+  }
+
   try {
     const input = brandProfileInputSchema.parse(await request.json());
     const profile = await (await createApplicationBrandService()).save(input);

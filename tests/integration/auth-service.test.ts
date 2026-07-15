@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTestDatabase } from "../helpers/database";
 import { createAuthService } from "@/modules/auth/service";
 import { loadApplicationDataKey } from "@/modules/security/data-key";
@@ -74,4 +74,104 @@ describe("AuthService", () => {
       "Administrator already exists",
     );
   });
+
+  it("invalidates every previously issued session when the password changes", async () => {
+    const { database, cleanup } = createTestDatabase();
+    const directory = await mkdtemp(join(tmpdir(), "wechat-publisher-auth-"));
+    const machineKeyPath = join(directory, "machine.key");
+    cleanups.push(
+      () => {
+        cleanup();
+      },
+      () => rm(directory, { recursive: true, force: true }),
+    );
+
+    const service = createAuthService(database, {
+      sessionSecret: new Uint8Array(32).fill(8),
+      machineKeyPath,
+    });
+    const firstBrowser = await service.bootstrap("original secure password");
+    const secondBrowser = await (async () => {
+      const distinctIssuedAt = Date.now() - 1_000;
+      const now = vi.spyOn(Date, "now").mockReturnValue(distinctIssuedAt);
+      try {
+        return await service.login("original secure password");
+      } finally {
+        now.mockRestore();
+      }
+    })();
+
+    expect(secondBrowser.token).not.toBe(firstBrowser.token);
+    await expect(service.verifySession(firstBrowser.token)).resolves.toEqual({
+      adminId: firstBrowser.adminId,
+    });
+    await expect(service.verifySession(secondBrowser.token)).resolves.toEqual({
+      adminId: firstBrowser.adminId,
+    });
+
+    await service.changePassword(
+      "original secure password",
+      "replacement secure password",
+    );
+
+    await expect(service.verifySession(firstBrowser.token)).rejects.toThrow(
+      "Invalid session",
+    );
+    await expect(service.verifySession(secondBrowser.token)).rejects.toThrow(
+      "Invalid session",
+    );
+    await expect(service.login("original secure password")).rejects.toThrow(
+      "Invalid password",
+    );
+    const nextSession = await service.login("replacement secure password");
+    await expect(service.verifySession(nextSession.token)).resolves.toEqual({
+      adminId: firstBrowser.adminId,
+    });
+  });
+
+  it("does not change credentials when session invalidation cannot commit", async () => {
+    const { database, cleanup } = createTestDatabase();
+    const directory = await mkdtemp(join(tmpdir(), "wechat-publisher-auth-"));
+    const machineKeyPath = join(directory, "machine.key");
+    cleanups.push(
+      () => {
+        cleanup();
+      },
+      () => rm(directory, { recursive: true, force: true }),
+    );
+
+    const service = createAuthService(database, {
+      sessionSecret: new Uint8Array(32).fill(9),
+      machineKeyPath,
+    });
+    const session = await service.bootstrap("original secure password");
+    database.sqlite.exec(`
+      create trigger fail_session_invalidation
+      before update of session_generation on admins
+      when new.session_generation > old.session_generation
+      begin
+        select raise(abort, 'session generation publication failed');
+      end;
+    `);
+
+    await expect(
+      service.changePassword(
+        "original secure password",
+        "replacement secure password",
+      ),
+    ).rejects.toThrow("session generation publication failed");
+
+    await expect(
+      service.login("original secure password"),
+    ).resolves.toMatchObject({
+      adminId: session.adminId,
+    });
+    await expect(service.login("replacement secure password")).rejects.toThrow(
+      "Invalid password",
+    );
+    await expect(service.verifySession(session.token)).resolves.toEqual({
+      adminId: session.adminId,
+    });
+  });
+
 });

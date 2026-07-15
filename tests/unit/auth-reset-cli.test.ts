@@ -341,7 +341,6 @@ describe("runResetAdminCli", () => {
       runResetAdminCli({
         databasePath: "/tmp/app.db",
         machineKeyPath: "/tmp/machine.key",
-        sessionKeyPath: "/tmp/session.key",
         prompt,
         acquireLock: vi.fn().mockResolvedValue({ release }),
         reset,
@@ -361,7 +360,6 @@ describe("runResetAdminCli", () => {
     await runResetAdminCli({
       databasePath: "/tmp/app.db",
       machineKeyPath: "/tmp/machine.key",
-      sessionKeyPath: "/tmp/session.key",
       prompt,
       acquireLock: vi.fn().mockResolvedValue({ release }),
       reset,
@@ -371,7 +369,6 @@ describe("runResetAdminCli", () => {
     expect(reset).toHaveBeenCalledWith({
       databasePath: "/tmp/app.db",
       machineKeyPath: "/tmp/machine.key",
-      sessionKeyPath: "/tmp/session.key",
       nextPassword: "new secure local password",
     });
     expect(release).toHaveBeenCalledTimes(1);
@@ -391,7 +388,6 @@ describe("runResetAdminCli", () => {
         runResetAdminCli({
           databasePath: "/tmp/app.db",
           machineKeyPath: "/tmp/machine.key",
-          sessionKeyPath: "/tmp/session.key",
           prompt,
           acquireLock: () => acquireApplicationLock(lockPath),
           reset,
@@ -429,7 +425,6 @@ describe("runResetAdminCli", () => {
     const run = runResetAdminCli({
       databasePath: "/tmp/app.db",
       machineKeyPath: "/tmp/machine.key",
-      sessionKeyPath: "/tmp/session.key",
       prompt,
       acquireLock: () => acquireApplicationLock(lockPath),
       reset,

@@ -11,6 +11,7 @@ export const admins = sqliteTable("admins", {
   keySalt: text("key_salt").notNull(),
   wrappedDataKey: text("wrapped_data_key").notNull(),
   machineWrappedDataKey: text("machine_wrapped_data_key").notNull(),
+  sessionGeneration: integer("session_generation").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });

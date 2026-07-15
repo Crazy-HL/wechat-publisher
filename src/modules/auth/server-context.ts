@@ -5,9 +5,7 @@ import { createDatabase, type AppDatabase } from "../db/client";
 import { createRuntimePaths } from "../runtime/paths";
 import { migrateDatabase } from "../db/migrate";
 import { loadOrCreateMachineKey } from "../security/machine-key";
-import { createAdminRepository } from "./repository";
 import { createAuthService, type AuthService } from "./service";
-import { verifySessionToken } from "./session";
 
 const privateKeyLength = 32;
 const ownerReadWriteMode = 0o600;
@@ -119,21 +117,15 @@ export async function createServerAuthContext(): Promise<ServerAuthContext> {
 
   await loadOrCreateMachineKey(paths.machineKeyPath);
 
+  const auth = createAuthService(database, {
+    sessionSecret,
+    machineKeyPath: paths.machineKeyPath,
+  });
   return {
     database,
-    auth: createAuthService(database, {
-      sessionSecret,
-      machineKeyPath: paths.machineKeyPath,
-    }),
-    async verifySession(token: string) {
-      const session = await verifySessionToken(token, sessionSecret);
-      const administrator = await createAdminRepository(database).getById(
-        session.adminId,
-      );
-      if (!administrator) {
-        throw new Error("Invalid session");
-      }
-      return session;
+    auth,
+    verifySession(token: string) {
+      return auth.verifySession(token);
     },
   };
 }

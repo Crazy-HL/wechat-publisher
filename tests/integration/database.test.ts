@@ -29,6 +29,7 @@ const requiredColumns = {
     "key_salt",
     "wrapped_data_key",
     "machine_wrapped_data_key",
+    "session_generation",
     "created_at",
     "updated_at",
   ],
@@ -59,9 +60,10 @@ const requiredColumns = {
 const nullIdInserts = [
   {
     table: "admins",
-    sql: `insert into admins values (
-      null, 'hash', 'salt', 'wrapped', 'machine-wrapped', 1, 1
-    )`,
+    sql: `insert into admins (
+      id, password_hash, key_salt, wrapped_data_key, machine_wrapped_data_key,
+      created_at, updated_at
+    ) values (null, 'hash', 'salt', 'wrapped', 'machine-wrapped', 1, 1)`,
   },
   {
     table: "encrypted_settings",
@@ -178,6 +180,39 @@ describe("database migrations", () => {
       migrateDatabase(database);
       migrateDatabase(database);
     }).not.toThrow();
+  });
+
+  it("adds session generation to an existing Phase 1 administrator table", () => {
+    const database = createDatabase(":memory:");
+    cleanups.push(() => database.sqlite.close());
+    database.sqlite.exec(`
+      create table admins (
+        id text not null primary key,
+        password_hash text not null,
+        key_salt text not null,
+        wrapped_data_key text not null,
+        machine_wrapped_data_key text not null,
+        created_at integer not null,
+        updated_at integer not null
+      );
+      insert into admins values (
+        'admin-1', 'hash', 'salt', 'wrapped', 'machine-wrapped', 1, 1
+      );
+    `);
+
+    migrateDatabase(database);
+
+    expect(
+      database.sqlite
+        .prepare("select session_generation from admins where id=?")
+        .pluck()
+        .get("admin-1"),
+    ).toBe(0);
+    expect(
+      getTableInfo(database.sqlite, "admins").find(
+        (column) => column.name === "session_generation",
+      ),
+    ).toMatchObject({ type: "INTEGER", notnull: 1 });
   });
 
   it("rolls back all schema changes when migration fails", () => {

@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { AppDatabase } from "../db/client";
 import { admins } from "../db/schema";
 
@@ -8,13 +8,14 @@ export type Administrator = {
   keySalt: string;
   wrappedDataKey: string;
   machineWrappedDataKey: string;
+  sessionGeneration: number;
   createdAt: Date;
   updatedAt: Date;
 };
 
 export type NewAdministrator = Omit<
   Administrator,
-  "createdAt" | "updatedAt"
+  "createdAt" | "updatedAt" | "sessionGeneration"
 >;
 
 export type PasswordUpdate = Pick<
@@ -47,6 +48,7 @@ export function createAdminRepository(database: AppDatabase) {
       const now = new Date();
       const administrator: Administrator = {
         ...input,
+        sessionGeneration: 0,
         createdAt: now,
         updatedAt: now,
       };
@@ -75,6 +77,7 @@ export function createAdminRepository(database: AppDatabase) {
           passwordHash: update.passwordHash,
           keySalt: update.keySalt,
           wrappedDataKey: update.wrappedDataKey,
+          sessionGeneration: sql`${admins.sessionGeneration} + 1`,
           updatedAt: new Date(),
         })
         .where(eq(admins.id, id))

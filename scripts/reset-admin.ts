@@ -21,7 +21,6 @@ export type ResetAdminPrompt = {
 type ResetPaths = {
   databasePath: string;
   machineKeyPath: string;
-  sessionKeyPath: string;
 };
 
 type RunResetAdminCliOptions = ResetPaths & {
@@ -83,7 +82,6 @@ export async function runResetAdminCli(
     await options.reset({
       databasePath: options.databasePath,
       machineKeyPath: options.machineKeyPath,
-      sessionKeyPath: options.sessionKeyPath,
       nextPassword,
     });
     options.prompt.write("Local administrator password reset complete.");
@@ -303,7 +301,6 @@ async function main() {
   await runResetAdminCli({
     databasePath: paths.databasePath,
     machineKeyPath: paths.machineKeyPath,
-    sessionKeyPath: paths.sessionKeyPath,
     prompt: createTerminalPrompt(),
     acquireLock: () => acquireApplicationLock(paths.applicationLockPath),
     reset: resetFromPaths,

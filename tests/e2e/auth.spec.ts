@@ -7,6 +7,9 @@ import { e2eRuntimePaths } from "./runtime";
 const password = "test administrator password";
 const nextPassword = "updated administrator password";
 const runtime = e2eRuntimePaths("auth");
+const trustedMutationHeaders = {
+  "x-wechat-publisher-request-client": "trusted-non-browser",
+};
 
 test.describe("administrator authentication", () => {
   test("bootstraps, logs out, changes the password, and rejects a second bootstrap", async ({
@@ -42,6 +45,7 @@ test.describe("administrator authentication", () => {
     ).toBe(0o600);
 
     const secondBootstrap = await request.post("/api/auth/bootstrap", {
+      headers: trustedMutationHeaders,
       data: { password: "another secure password" },
     });
     expect(secondBootstrap.status()).toBe(409);
@@ -49,7 +53,9 @@ test.describe("administrator authentication", () => {
       error: "Unable to authenticate",
     });
 
-    const logout = await page.request.post("/api/auth/logout");
+    const logout = await page.request.post("/api/auth/logout", {
+      headers: trustedMutationHeaders,
+    });
     expect(logout.ok()).toBe(true);
     await page.goto("/");
     await expect(page).toHaveURL(/\/login$/);
@@ -59,6 +65,7 @@ test.describe("administrator authentication", () => {
     const changePassword = await page.request.post(
       "/api/auth/change-password",
       {
+        headers: trustedMutationHeaders,
         data: {
           currentPassword: password,
           nextPassword,

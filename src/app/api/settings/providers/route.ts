@@ -3,6 +3,7 @@ import { z } from "zod";
 import { createServerAuthContext } from "@/modules/auth/server-context";
 import { createRuntimePaths } from "@/modules/runtime/paths";
 import { createMachineSettingsService } from "@/modules/settings/bootstrap";
+import { guardMutationRequest } from "@/modules/security/mutation-request";
 import type { SettingsService } from "@/modules/settings/service";
 import {
   imageProviderPublicSettingsSchema,
@@ -95,6 +96,11 @@ export async function GET() {
 }
 
 export async function PUT(request: Request) {
+  const rejection = guardMutationRequest(request, { body: "json" });
+  if (rejection) {
+    return rejection;
+  }
+
   try {
     const input = providerInputSchema.parse(await request.json());
     const service = await createProviderSettingsService();

@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { execFile } from "node:child_process";
 import {
   chmod,
   lstat,
@@ -9,12 +10,14 @@ import {
   rm,
 } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { promisify } from "node:util";
 import { createRuntimePaths } from "../runtime/paths";
 
 const ownerFileName = "owner.json";
 const ownerDirectoryMode = 0o700;
 const ownerFileMode = 0o600;
 const operationRetryLimit = 50;
+const execFileAsync = promisify(execFile);
 
 function hasErrorCode(error: unknown, code: string): boolean {
   return (
@@ -50,12 +53,14 @@ function isOwner(value: unknown): value is ApplicationLockOwner {
   }
   const record = value as Partial<ApplicationLockOwner>;
   return (
-    record.version === 1 &&
+    record.version === 2 &&
     typeof record.token === "string" &&
     /^[A-Za-z0-9_-]{8,128}$/.test(record.token) &&
     typeof record.pid === "number" &&
     Number.isSafeInteger(record.pid) &&
-    record.pid > 0
+    record.pid > 0 &&
+    typeof record.processIdentity === "string" &&
+    /^[\x20-\x7e]{8,512}$/.test(record.processIdentity)
   );
 }
 
@@ -79,9 +84,10 @@ export function applicationLockPath(
 }
 
 export type ApplicationLockOwner = {
-  version: 1;
+  version: 2;
   token: string;
   pid: number;
+  processIdentity: string;
 };
 
 type ObservedApplicationLock = {
@@ -106,6 +112,71 @@ export function isApplicationProcessAlive(pid: number): boolean {
       return true;
     }
     if (hasErrorCode(error, "ESRCH")) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+async function readLinuxProcessIdentity(pid: number): Promise<string> {
+  const [bootId, stat] = await Promise.all([
+    readFile("/proc/sys/kernel/random/boot_id", "utf8"),
+    readFile(`/proc/${pid}/stat`, "utf8"),
+  ]);
+  const commandEnd = stat.lastIndexOf(")");
+  if (commandEnd < 0) {
+    throw new Error("Invalid Linux process metadata");
+  }
+  const fieldsAfterCommand = stat.slice(commandEnd + 1).trim().split(/\s+/);
+  const startTicks = fieldsAfterCommand[19];
+  if (!startTicks || !/^\d+$/.test(startTicks)) {
+    throw new Error("Invalid Linux process start identity");
+  }
+  return `linux:${bootId.trim()}:${startTicks}`;
+}
+
+async function readDarwinProcessIdentity(pid: number): Promise<string> {
+  const { stdout } = await execFileAsync(
+    "/bin/ps",
+    ["-o", "lstart=", "-p", String(pid)],
+    { encoding: "utf8" },
+  );
+  const startedAt = stdout.trim().replace(/\s+/g, " ");
+  if (!startedAt) {
+    throw new Error("Application process is not running");
+  }
+  return `darwin:${startedAt}`;
+}
+
+export async function readApplicationProcessIdentity(
+  pid: number,
+): Promise<string> {
+  validateProcessId(pid);
+  if (!isApplicationProcessAlive(pid)) {
+    throw new Error("Application process is not running");
+  }
+
+  if (process.platform === "linux") {
+    return readLinuxProcessIdentity(pid);
+  }
+  if (process.platform === "darwin") {
+    return readDarwinProcessIdentity(pid);
+  }
+  throw new Error(`Unsupported application lock platform: ${process.platform}`);
+}
+
+async function applicationProcessMatches(
+  owner: ApplicationLockOwner,
+): Promise<boolean> {
+  if (!isApplicationProcessAlive(owner.pid)) {
+    return false;
+  }
+  try {
+    return (
+      (await readApplicationProcessIdentity(owner.pid)) === owner.processIdentity
+    );
+  } catch (error) {
+    if (!isApplicationProcessAlive(owner.pid)) {
       return false;
     }
     throw error;
@@ -213,7 +284,7 @@ export async function reclaimStaleApplicationLock(
   path: string,
   expectedOwner: ApplicationLockOwner,
 ): Promise<boolean> {
-  if (isApplicationProcessAlive(expectedOwner.pid)) {
+  if (await applicationProcessMatches(expectedOwner)) {
     return false;
   }
 
@@ -221,7 +292,8 @@ export async function reclaimStaleApplicationLock(
   if (
     !observed?.owner ||
     observed.owner.token !== expectedOwner.token ||
-    observed.owner.pid !== expectedOwner.pid
+    observed.owner.pid !== expectedOwner.pid ||
+    observed.owner.processIdentity !== expectedOwner.processIdentity
   ) {
     return false;
   }
@@ -234,11 +306,10 @@ export async function applicationLockIsOwnedBy(
   ownerToken: string,
 ): Promise<boolean> {
   const observed = await observeApplicationLock(path);
-  return Boolean(
-    observed?.owner &&
-      observed.owner.token === ownerToken &&
-      isApplicationProcessAlive(observed.owner.pid),
-  );
+  if (!observed?.owner || observed.owner.token !== ownerToken) {
+    return false;
+  }
+  return applicationProcessMatches(observed.owner);
 }
 
 export async function probeApplicationLock(path: string): Promise<boolean> {
@@ -249,7 +320,7 @@ export async function probeApplicationLock(path: string): Promise<boolean> {
     }
 
     if (observed.owner) {
-      if (isApplicationProcessAlive(observed.owner.pid)) {
+      if (await applicationProcessMatches(observed.owner)) {
         return true;
       }
       await reclaimStaleApplicationLock(path, observed.owner);
@@ -267,15 +338,17 @@ async function updateApplicationLockProcess(
   pid: number,
 ): Promise<boolean> {
   validateProcessId(pid);
+  const processIdentity = await readApplicationProcessIdentity(pid);
   const observed = await observeApplicationLock(path);
   if (!observed?.owner || observed.owner.token !== ownerToken) {
     return false;
   }
 
   const nextOwner: ApplicationLockOwner = {
-    version: 1,
+    version: 2,
     token: ownerToken,
     pid,
+    processIdentity,
   };
   const temporaryPath = join(
     path,
@@ -344,11 +417,13 @@ export async function acquireApplicationLock(
 ): Promise<ApplicationLock> {
   validateProcessId(pid);
   await mkdir(dirname(path), { recursive: true });
+  const processIdentity = await readApplicationProcessIdentity(pid);
 
   const owner: ApplicationLockOwner = {
-    version: 1,
+    version: 2,
     token: randomBytes(16).toString("hex"),
     pid,
+    processIdentity,
   };
   const preparedPath = await prepareCandidate(path, owner);
   let acquired = false;
@@ -369,7 +444,7 @@ export async function acquireApplicationLock(
         }
 
         if (observed.owner) {
-          if (isApplicationProcessAlive(observed.owner.pid)) {
+          if (await applicationProcessMatches(observed.owner)) {
             throw new Error("Application is already running");
           }
           await reclaimStaleApplicationLock(path, observed.owner);

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { createServerAuthContext } from "@/modules/auth/server-context";
 import { createRuntimePaths } from "@/modules/runtime/paths";
 import { createMachineSettingsService } from "@/modules/settings/bootstrap";
+import { guardMutationRequest } from "@/modules/security/mutation-request";
 import {
   testImageProvider,
   testTextProvider,
@@ -28,6 +29,11 @@ const testInputSchema = z.discriminatedUnion("kind", [
 ]);
 
 export async function POST(request: Request) {
+  const rejection = guardMutationRequest(request, { body: "json" });
+  if (rejection) {
+    return rejection;
+  }
+
   try {
     const input = testInputSchema.parse(await request.json());
     const { database } = await createServerAuthContext();

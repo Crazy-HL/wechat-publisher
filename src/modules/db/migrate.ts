@@ -9,6 +9,7 @@ export function migrateDatabase({ sqlite }: AppDatabase): void {
         key_salt text not null,
         wrapped_data_key text not null,
         machine_wrapped_data_key text not null,
+        session_generation integer not null default 0,
         created_at integer not null,
         updated_at integer not null
       );
@@ -40,6 +41,15 @@ export function migrateDatabase({ sqlite }: AppDatabase): void {
         updated_at integer not null
       );
     `);
+
+    const adminColumns = sqlite.pragma("table_info(admins)") as Array<{
+      name: string;
+    }>;
+    if (!adminColumns.some((column) => column.name === "session_generation")) {
+      sqlite.exec(
+        "alter table admins add column session_generation integer not null default 0",
+      );
+    }
   });
 
   migrate();

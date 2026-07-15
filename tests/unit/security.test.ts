@@ -58,22 +58,46 @@ describe("local security", () => {
 
   it("round-trips a signed administrator session and rejects another secret", async () => {
     const secret = randomBytes(32);
-    const token = await createSessionToken("admin-1", secret);
+    const token = await createSessionToken("admin-1", 7, secret);
 
     expect(token).not.toContain("admin-1");
     const payload = decodeJwt(token);
     expect((payload.exp ?? 0) - (payload.iat ?? 0)).toBe(12 * 60 * 60);
     await expect(verifySessionToken(token, secret)).resolves.toEqual({
       adminId: "admin-1",
+      sessionGeneration: 7,
     });
     await expect(
       verifySessionToken(token, randomBytes(32)),
     ).rejects.toThrow();
   });
 
+  it("rejects a session without a nonnegative integer session generation", async () => {
+    const secret = randomBytes(32);
+    const invalidGenerations = [undefined, -1, 1.5, "1"];
+
+    for (const sessionGeneration of invalidGenerations) {
+      const token = await new SignJWT({
+        adminId: "admin-1",
+        sessionGeneration,
+      })
+        .setProtectedHeader({ alg: "HS256" })
+        .setIssuedAt()
+        .setExpirationTime("12h")
+        .sign(secret);
+
+      await expect(verifySessionToken(token, secret)).rejects.toThrow(
+        "Invalid session",
+      );
+    }
+  });
+
   it("rejects a session without an expiration claim", async () => {
     const secret = randomBytes(32);
-    const token = await new SignJWT({ adminId: "admin-1" })
+    const token = await new SignJWT({
+      adminId: "admin-1",
+      sessionGeneration: 0,
+    })
       .setProtectedHeader({ alg: "HS256" })
       .setIssuedAt()
       .sign(secret);
@@ -83,7 +107,10 @@ describe("local security", () => {
 
   it("rejects a session without an issued-at claim", async () => {
     const secret = randomBytes(32);
-    const token = await new SignJWT({ adminId: "admin-1" })
+    const token = await new SignJWT({
+      adminId: "admin-1",
+      sessionGeneration: 0,
+    })
       .setProtectedHeader({ alg: "HS256" })
       .setExpirationTime("12h")
       .sign(secret);
@@ -94,7 +121,10 @@ describe("local security", () => {
   it("rejects an expired session", async () => {
     const secret = randomBytes(32);
     const now = Math.floor(Date.now() / 1000);
-    const token = await new SignJWT({ adminId: "admin-1" })
+    const token = await new SignJWT({
+      adminId: "admin-1",
+      sessionGeneration: 0,
+    })
       .setProtectedHeader({ alg: "HS256" })
       .setIssuedAt(now - 60)
       .setExpirationTime(now - 1)
@@ -105,7 +135,10 @@ describe("local security", () => {
 
   it("rejects a session signed with a non-HS256 algorithm", async () => {
     const secret = randomBytes(64);
-    const token = await new SignJWT({ adminId: "admin-1" })
+    const token = await new SignJWT({
+      adminId: "admin-1",
+      sessionGeneration: 0,
+    })
       .setProtectedHeader({ alg: "HS512" })
       .setIssuedAt()
       .setExpirationTime("12h")
@@ -117,7 +150,10 @@ describe("local security", () => {
   it("rejects a session whose declared lifetime exceeds twelve hours", async () => {
     const secret = randomBytes(32);
     const now = Math.floor(Date.now() / 1000);
-    const token = await new SignJWT({ adminId: "admin-1" })
+    const token = await new SignJWT({
+      adminId: "admin-1",
+      sessionGeneration: 0,
+    })
       .setProtectedHeader({ alg: "HS256" })
       .setIssuedAt(now)
       .setExpirationTime(now + 12 * 60 * 60 + 1)
