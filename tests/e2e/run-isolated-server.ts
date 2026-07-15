@@ -2,10 +2,11 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runApplication } from "../../scripts/run-app";
+import { prepareIsolatedE2EProject } from "./project-root";
 import {
-  prepareIsolatedE2EProject,
-  removeIsolatedE2ERoot,
-} from "./project-root";
+  assertE2ESuiteOwnership,
+  e2eSuiteTokenEnvironmentVariable,
+} from "./suite-ownership";
 import { e2eRuntimePaths, type E2EProjectName } from "./runtime";
 
 function parseProjectName(value: string | undefined): E2EProjectName {
@@ -22,7 +23,10 @@ export async function runIsolatedE2EServer(
 ): Promise<number> {
   const checkoutRoot = process.cwd();
   const runtime = e2eRuntimePaths(projectName, checkoutRoot);
-  await removeIsolatedE2ERoot(runtime.rootDirectory);
+  await assertE2ESuiteOwnership(
+    checkoutRoot,
+    process.env[e2eSuiteTokenEnvironmentVariable],
+  );
   await mkdir(runtime.rootDirectory, { recursive: true });
   await prepareIsolatedE2EProject(runtime, checkoutRoot);
   await writeFile(runtime.ownerMarkerPath, runtime.ownerMarker, "utf8");
@@ -40,7 +44,6 @@ export async function runIsolatedE2EServer(
     return await runApplication("dev");
   } finally {
     process.chdir(checkoutRoot);
-    await removeIsolatedE2ERoot(runtime.rootDirectory);
   }
 }
 

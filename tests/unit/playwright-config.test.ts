@@ -19,6 +19,10 @@ describe("Playwright runtime isolation", () => {
       "http://127.0.0.1:3102",
     ]);
     expect(e2eTopology.webServer).toHaveLength(2);
+    expect(e2eTopology.webServer.map((server) => server.command)).toEqual([
+      "node --import tsx tests/e2e/run-isolated-server.ts auth",
+      "node --import tsx tests/e2e/run-isolated-server.ts settings",
+    ]);
     expect(
       e2eTopology.webServer.every(
         (server) => server.reuseExistingServer === false,
@@ -64,7 +68,7 @@ describe("Playwright runtime isolation", () => {
     ) as { scripts: Record<string, string> };
 
     expect(packageJson.scripts["test:e2e"]).toBe(
-      "tsx tests/e2e/run-suite.ts",
+      "node --import tsx tests/e2e/run-suite.ts",
     );
   });
 });

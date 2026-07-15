@@ -229,6 +229,18 @@ export async function reclaimStaleApplicationLock(
   return quarantineObservedApplicationLock(path, observed);
 }
 
+export async function applicationLockIsOwnedBy(
+  path: string,
+  ownerToken: string,
+): Promise<boolean> {
+  const observed = await observeApplicationLock(path);
+  return Boolean(
+    observed?.owner &&
+      observed.owner.token === ownerToken &&
+      isApplicationProcessAlive(observed.owner.pid),
+  );
+}
+
 export async function probeApplicationLock(path: string): Promise<boolean> {
   for (let attempt = 0; attempt < operationRetryLimit; attempt += 1) {
     const observed = await observeApplicationLock(path);

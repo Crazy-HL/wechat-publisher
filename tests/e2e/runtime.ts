@@ -50,7 +50,7 @@ export const e2eTopology = {
   webServer: projectDefinitions.map((project) => {
     const runtime = e2eRuntimePaths(project.name);
     return {
-      command: `tsx tests/e2e/run-isolated-server.ts ${project.name}`,
+      command: `node --import tsx tests/e2e/run-isolated-server.ts ${project.name}`,
       url: runtime.baseURL,
       reuseExistingServer: false,
       gracefulShutdown: { signal: "SIGTERM" as const, timeout: 10_000 },

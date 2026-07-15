@@ -35,9 +35,10 @@ describe("E2E checkout audit", () => {
     await writeFile(join(checkout, "next-env.d.ts"), "generated next metadata\n");
     await mkdir(join(checkout, ".playwright-runtime"));
     await mkdir(join(checkout, "test-results"));
+    await mkdir(join(checkout, "playwright-report"));
 
     await expect(assertE2ECheckoutUnchanged(checkout, before)).rejects.toThrow(
-      /tsconfig\.json.*next-env\.d\.ts.*\.playwright-runtime.*test-results/s,
+      /tsconfig\.json.*next-env\.d\.ts.*\.playwright-runtime.*test-results.*playwright-report/s,
     );
   });
 });

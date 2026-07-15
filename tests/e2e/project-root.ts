@@ -5,7 +5,6 @@ import {
   lstat,
   mkdir,
   readdir,
-  rm,
   symlink,
 } from "node:fs/promises";
 import { join } from "node:path";
@@ -58,26 +57,6 @@ async function makeTreeReadOnly(path: string): Promise<void> {
 async function copyReadOnlyDirectory(source: string, destination: string) {
   await cp(source, destination, { recursive: true });
   await makeTreeReadOnly(destination);
-}
-
-async function makeTreeOwnerWritable(path: string): Promise<void> {
-  if (!(await pathExists(path))) return;
-  const details = await lstat(path);
-  if (details.isSymbolicLink()) return;
-  if (details.isDirectory()) {
-    await chmod(path, 0o700);
-    const entries = await readdir(path);
-    await Promise.all(
-      entries.map((entry) => makeTreeOwnerWritable(join(path, entry))),
-    );
-    return;
-  }
-  await chmod(path, 0o600);
-}
-
-export async function removeIsolatedE2ERoot(path: string): Promise<void> {
-  await makeTreeOwnerWritable(path);
-  await rm(path, { recursive: true, force: true });
 }
 
 export async function prepareIsolatedE2EProject(

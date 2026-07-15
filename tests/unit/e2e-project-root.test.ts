@@ -2,10 +2,8 @@ import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  prepareIsolatedE2EProject,
-  removeIsolatedE2ERoot,
-} from "../e2e/project-root";
+import { prepareIsolatedE2EProject } from "../e2e/project-root";
+import { acquireE2ESuiteOwnership } from "../e2e/suite-ownership";
 import { e2eRuntimePaths } from "../e2e/runtime";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -34,8 +32,12 @@ describe("isolated E2E project root", () => {
     await writeFile(join(checkout, "public", "asset.txt"), "asset\n");
 
     const runtime = e2eRuntimePaths("settings", checkout);
+    const ownership = await acquireE2ESuiteOwnership(checkout, {
+      lockRoot: join(checkout, "locks"),
+    });
+    cleanups.push(() => ownership.release());
+    cleanups.push(() => ownership.resetRuntime());
     await prepareIsolatedE2EProject(runtime, checkout);
-    cleanups.push(() => removeIsolatedE2ERoot(runtime.rootDirectory));
 
     for (const file of [
       "package.json",

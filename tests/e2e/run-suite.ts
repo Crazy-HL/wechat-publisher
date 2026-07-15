@@ -1,10 +1,20 @@
-import { spawn } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { removeIsolatedE2ERoot } from "./project-root";
-import { e2eRuntimeRoot } from "./runtime";
+import { validatePlaywrightArguments } from "./cli-policy";
+import { watchDependencyMutations } from "./dependency-audit";
+import {
+  createTerminationController,
+  runManagedChild,
+  type ManagedChildCommand,
+  type ManagedChildResult,
+  type ManagedSignal,
+} from "./process-lifecycle";
+import {
+  acquireE2ESuiteOwnership,
+  e2eSuiteTokenEnvironmentVariable,
+} from "./suite-ownership";
 
 type OptionalFileState =
   | { exists: false }
@@ -15,7 +25,21 @@ export type E2ECheckoutState = {
   nextEnvironment: OptionalFileState;
 };
 
+export type E2ESuiteRunOptions = {
+  childCommand?: ManagedChildCommand;
+  lockRoot?: string;
+  parentProcessIds?: number[];
+  parentPollIntervalMs?: number;
+  shutdownGraceMs?: number;
+  forceKillGraceMs?: number;
+};
+
 const require = createRequire(import.meta.url);
+const signalExitCodes: Record<ManagedSignal, number> = {
+  SIGHUP: 129,
+  SIGINT: 130,
+  SIGTERM: 143,
+};
 
 async function readOptionalFile(path: string): Promise<OptionalFileState> {
   try {
@@ -83,7 +107,11 @@ export async function assertE2ECheckoutUnchanged(
   if (!fileStateMatches(before.nextEnvironment, after.nextEnvironment)) {
     issues.push("root next-env.d.ts changed");
   }
-  for (const output of [".playwright-runtime", "test-results"] as const) {
+  for (const output of [
+    ".playwright-runtime",
+    "test-results",
+    "playwright-report",
+  ] as const) {
     if (await pathExists(join(checkoutRoot, output))) {
       issues.push(`${output} residue remains`);
     }
@@ -94,42 +122,150 @@ export async function assertE2ECheckoutUnchanged(
   }
 }
 
-async function runPlaywright(
-  checkoutRoot: string,
-  arguments_: string[],
-): Promise<number> {
-  const child = spawn(
-    process.execPath,
-    [require.resolve("@playwright/test/cli"), "test", ...arguments_],
-    { cwd: checkoutRoot, env: process.env, stdio: "inherit" },
-  );
+function defaultPlaywrightCommand(arguments_: string[]): ManagedChildCommand {
+  return {
+    command: process.execPath,
+    arguments: [
+      require.resolve("@playwright/test/cli"),
+      "test",
+      ...arguments_,
+    ],
+  };
+}
 
-  return new Promise<number>((resolveExit, reject) => {
-    child.once("error", reject);
-    child.once("exit", (code) => resolveExit(code ?? 1));
-  });
+function sanitizedEnvironment(ownerToken: string): NodeJS.ProcessEnv {
+  const environment = { ...process.env };
+  for (const name of Object.keys(environment)) {
+    if (
+      name === "NO_COLOR" ||
+      name === "PLAYWRIGHT_HTML_OPEN" ||
+      name === "PLAYWRIGHT_HTML_REPORT" ||
+      name === "PLAYWRIGHT_LAST_RUN_OUTPUT_FILE" ||
+      name === "PW_TEST_HTML_REPORT_OPEN" ||
+      /^PLAYWRIGHT_(?:BLOB|HTML|JSON|JUNIT)_OUTPUT_(?:DIR|FILE|NAME)$/.test(
+        name,
+      )
+    ) {
+      delete environment[name];
+    }
+  }
+  environment[e2eSuiteTokenEnvironmentVariable] = ownerToken;
+  return environment;
+}
+
+function combineErrors(errors: unknown[]): Error | undefined {
+  const failures = errors.filter((error) => error !== undefined);
+  if (failures.length === 0) return undefined;
+  if (failures.length === 1) {
+    return failures[0] instanceof Error
+      ? failures[0]
+      : new Error("Isolated E2E suite failed");
+  }
+  return new AggregateError(failures, "Isolated E2E suite cleanup failed");
 }
 
 export async function runAuditedE2ESuite(
   arguments_: string[],
   checkoutRoot = process.cwd(),
-): Promise<number> {
-  await removeIsolatedE2ERoot(e2eRuntimeRoot(checkoutRoot));
-  const before = await captureE2ECheckoutState(checkoutRoot);
-  let result = 1;
+  options: E2ESuiteRunOptions = {},
+): Promise<ManagedChildResult> {
+  const playwrightArguments = validatePlaywrightArguments(arguments_);
+  const controller = createTerminationController({
+    parentProcessIds: options.parentProcessIds,
+    parentPollIntervalMs: options.parentPollIntervalMs,
+  });
+  let ownership;
+  let before: E2ECheckoutState | undefined;
+  let dependencyAudit;
+  let result: ManagedChildResult | undefined;
+  let primaryError: unknown;
+  const cleanupErrors: unknown[] = [];
 
   try {
-    result = await runPlaywright(checkoutRoot, arguments_);
+    ownership = await acquireE2ESuiteOwnership(checkoutRoot, {
+      lockRoot: options.lockRoot,
+    });
+    await ownership.resetRuntime();
+    before = await captureE2ECheckoutState(checkoutRoot);
+    dependencyAudit = await watchDependencyMutations(
+      join(checkoutRoot, "node_modules"),
+    );
+    result = await runManagedChild(
+      options.childCommand ?? defaultPlaywrightCommand(playwrightArguments),
+      controller,
+      {
+        cwd: checkoutRoot,
+        environment: sanitizedEnvironment(ownership.ownerToken),
+        shutdownGraceMs: options.shutdownGraceMs,
+        forceKillGraceMs: options.forceKillGraceMs,
+      },
+    );
+  } catch (error) {
+    primaryError = error;
   } finally {
-    await removeIsolatedE2ERoot(e2eRuntimeRoot(checkoutRoot));
-    await assertE2ECheckoutUnchanged(checkoutRoot, before);
+    if (dependencyAudit) {
+      try {
+        await dependencyAudit.stopAndAssertUnchanged();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
+    if (ownership) {
+      try {
+        await ownership.resetRuntime();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
+    if (before) {
+      try {
+        await assertE2ECheckoutUnchanged(checkoutRoot, before);
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
+    if (ownership) {
+      try {
+        await ownership.release();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
+    controller.dispose();
   }
 
-  return result;
+  const failure = combineErrors([primaryError, ...cleanupErrors]);
+  if (failure) throw failure;
+  if (!result) throw new Error("Playwright did not produce an exit result");
+  return controller.signal ? { exitCode: 128, signal: controller.signal } : result;
+}
+
+export async function runE2ESuiteCli(
+  arguments_: string[],
+  checkoutRoot = process.cwd(),
+  options: E2ESuiteRunOptions = {},
+): Promise<void> {
+  const result = await runAuditedE2ESuite(arguments_, checkoutRoot, options);
+  if (result.signal && result.signal in signalExitCodes) {
+    const signal = result.signal as ManagedSignal;
+    process.removeAllListeners(signal);
+    const fallback = setTimeout(
+      () => process.exit(signalExitCodes[signal]),
+      100,
+    );
+    process.kill(process.pid, signal);
+    await new Promise<void>((resolve) => {
+      fallback.unref();
+      setTimeout(resolve, 150);
+    });
+    process.exitCode = signalExitCodes[signal];
+    return;
+  }
+  process.exitCode = result.exitCode;
 }
 
 async function main() {
-  process.exitCode = await runAuditedE2ESuite(process.argv.slice(2));
+  await runE2ESuiteCli(process.argv.slice(2));
 }
 
 if (

@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   acquireApplicationLock,
+  applicationLockIsOwnedBy,
   probeApplicationLock,
   reclaimStaleApplicationLock,
   releaseApplicationLock,
@@ -128,6 +129,19 @@ describe("application lock", () => {
     await expect(acquireApplicationLock(path)).rejects.toThrow(
       "Application is already running",
     );
+  });
+
+  it("verifies a live lock by owner token without transferring ownership", async () => {
+    const path = await createLockPath();
+    const lock = await acquireApplicationLock(path);
+    cleanups.push(() => lock.release());
+
+    await expect(
+      applicationLockIsOwnedBy(path, lock.ownerToken),
+    ).resolves.toBe(true);
+    await expect(
+      applicationLockIsOwnedBy(path, "different-owner-token"),
+    ).resolves.toBe(false);
   });
 
   it("does not let a non-owner release the lock", async () => {
