@@ -1,6 +1,6 @@
+import { execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { Writable } from "node:stream";
 import { join, resolve } from "node:path";
 import { createDatabase } from "../src/modules/db/client";
 import { migrateDatabase } from "../src/modules/db/migrate";
@@ -92,43 +92,128 @@ export async function runResetAdminCli(
   }
 }
 
-function createTerminalPrompt(): ResetAdminPrompt {
-  function ask(message: string, hidden: boolean): Promise<string> {
-    return new Promise((resolveAnswer) => {
-      let muted = false;
-      const output = new Writable({
-        write(chunk, encoding, callback) {
-          if (!muted) {
-            process.stdout.write(chunk, encoding as BufferEncoding);
-          }
-          callback();
-        },
-      });
-      const readline = createInterface({ input: process.stdin, output });
-      process.stdout.write(message);
-      muted = hidden;
-      readline.question("", (answer) => {
-        readline.close();
-        if (hidden) {
-          process.stdout.write("\n");
-        }
-        resolveAnswer(answer);
-      });
+type TerminalInput = NodeJS.ReadStream & {
+  fd: number;
+  isTTY?: boolean;
+};
+
+type TerminalOutput = Pick<NodeJS.WriteStream, "write">;
+
+function runStty(input: TerminalInput, arguments_: string[]): string {
+  return execFileSync("stty", arguments_, {
+    encoding: "utf8",
+    stdio: [input.fd, "pipe", "pipe"],
+  }).trim();
+}
+
+function readLineWithoutReadlineEcho(
+  input: TerminalInput,
+  onReady: () => void,
+): Promise<string> {
+  return new Promise((resolveAnswer, rejectAnswer) => {
+    const readline = createInterface({
+      input,
+      crlfDelay: Infinity,
+      terminal: false,
     });
+    let settled = false;
+    const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+
+    const cleanup = () => {
+      readline.off("line", onLine);
+      readline.off("close", onClose);
+      input.off("error", onError);
+      for (const signal of signals) {
+        process.off(signal, onSignal);
+      }
+      readline.close();
+    };
+    const settle = (action: () => void) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      action();
+    };
+    const onLine = (answer: string) => settle(() => resolveAnswer(answer));
+    const onClose = () =>
+      settle(() => rejectAnswer(new Error("Password input closed")));
+    const onError = (error: Error) => settle(() => rejectAnswer(error));
+    const onSignal = () =>
+      settle(() => rejectAnswer(new Error("Password input interrupted")));
+
+    readline.once("line", onLine);
+    readline.once("close", onClose);
+    input.once("error", onError);
+    for (const signal of signals) {
+      process.once(signal, onSignal);
+    }
+
+    try {
+      onReady();
+    } catch (error) {
+      settle(() => rejectAnswer(error));
+    }
+  });
+}
+
+export async function readHiddenLine(
+  message: string,
+  input: TerminalInput = process.stdin,
+  output: TerminalOutput = process.stdout,
+): Promise<string> {
+  if (input.isTTY !== true) {
+    throw new Error("Password input requires an interactive terminal");
   }
 
+  const originalState = runStty(input, ["-g"]);
+  let echoDisabled = false;
+  try {
+    runStty(input, ["-echo"]);
+    echoDisabled = true;
+    return await readLineWithoutReadlineEcho(input, () => {
+      output.write(message);
+    });
+  } finally {
+    try {
+      if (echoDisabled) {
+        runStty(input, [originalState]);
+      }
+    } finally {
+      output.write("\n");
+    }
+  }
+}
+
+function readVisibleLine(message: string): Promise<string> {
+  return new Promise((resolveAnswer) => {
+    const readline = createInterface({
+      input: process.stdin,
+      output: process.stdout,
+    });
+    readline.question(message, (answer) => {
+      readline.close();
+      resolveAnswer(answer);
+    });
+  });
+}
+
+function createTerminalPrompt(): ResetAdminPrompt {
   return {
     write(message) {
       process.stdout.write(`${message}\n`);
     },
     async confirm(message) {
-      return (await ask(`${message} [y/N] `, false)).trim().toLowerCase() === "y";
+      return (await readVisibleLine(`${message} [y/N] `))
+        .trim()
+        .toLowerCase() === "y";
     },
     readLine(message) {
-      return ask(message, false);
+      return readVisibleLine(message);
     },
     readSecret(message) {
-      return ask(message, true);
+      return readHiddenLine(message);
     },
   };
 }
