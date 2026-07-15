@@ -12,6 +12,10 @@ function jsonResponse(value: unknown, status = 200) {
   });
 }
 
+function structuredTextResponse(content = '{"ok":true}') {
+  return jsonResponse({ choices: [{ message: { content } }] });
+}
+
 function streamingResponse(
   chunks: Uint8Array[],
   headers: Record<string, string>,
@@ -36,10 +40,8 @@ afterEach(() => {
 });
 
 describe("provider connection probes", () => {
-  it("tests a text provider through the bounded models endpoint", async () => {
-    const fetchImpl = vi.fn().mockResolvedValue(
-      jsonResponse({ data: [{ id: "model" }] }),
-    );
+  it("tests a text provider with a minimal strict structured-output request", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(structuredTextResponse());
 
     await expect(
       testTextProvider(
@@ -55,20 +57,46 @@ describe("provider connection probes", () => {
 
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     const [url, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("https://example.test/v1/models");
+    expect(url).toBe("https://example.test/v1/chat/completions");
     expect(init).toMatchObject({
-      method: "GET",
-      headers: { authorization: "Bearer key" },
+      method: "POST",
+      headers: {
+        authorization: "Bearer key",
+        "content-type": "application/json",
+      },
     });
-    expect(init.body).toBeUndefined();
+    expect(JSON.parse(String(init.body))).toEqual({
+      model: "model",
+      messages: [
+        {
+          role: "user",
+          content: 'Return exactly {"ok":true}.',
+        },
+      ],
+      response_format: {
+        type: "json_schema",
+        json_schema: {
+          name: "provider_connection_test",
+          strict: true,
+          schema: {
+            type: "object",
+            properties: {
+              ok: { type: "boolean", const: true },
+            },
+            required: ["ok"],
+            additionalProperties: false,
+          },
+        },
+      },
+      temperature: 0,
+      max_tokens: 8,
+    });
     expect(init.signal).toBeInstanceOf(AbortSignal);
     expect(init.redirect).toBe("error");
   });
 
   it("preserves a configured provider base path when composing probe endpoints", async () => {
-    const fetchImpl = vi.fn().mockResolvedValue(
-      jsonResponse({ data: [{ id: "model" }] }),
-    );
+    const fetchImpl = vi.fn().mockResolvedValue(structuredTextResponse());
 
     await testTextProvider(
       {
@@ -81,13 +109,13 @@ describe("provider connection probes", () => {
     );
 
     expect(fetchImpl.mock.calls[0]?.[0]).toBe(
-      "https://example.test/gateway/openai/v1/models",
+      "https://example.test/gateway/openai/v1/chat/completions",
     );
   });
 
-  it("rejects a text response that does not list the configured model", async () => {
+  it("rejects model-list accessibility without a structured inference result", async () => {
     const fetchImpl = vi.fn().mockResolvedValue(
-      jsonResponse({ data: [{ id: "different-model" }] }),
+      jsonResponse({ data: [{ id: "text-model" }] }),
     );
 
     await expect(
@@ -108,13 +136,93 @@ describe("provider connection probes", () => {
   });
 
   it.each([
+    ["null envelope", null],
+    ["array envelope", []],
+    ["missing choices", {}],
+    ["non-array choices", { choices: {} }],
+    ["empty choices", { choices: [] }],
+    ["non-object choice", { choices: [null] }],
+    ["missing message", { choices: [{}] }],
+    ["non-object message", { choices: [{ message: null }] }],
+    ["missing content", { choices: [{ message: {} }] }],
+    [
+      "non-string content",
+      { choices: [{ message: { content: { ok: true } } }] },
+    ],
+    [
+      "refusal",
+      {
+        choices: [
+          {
+            message: { content: '{"ok":true}', refusal: "Unsupported request" },
+          },
+        ],
+      },
+    ],
+  ])(
+    "rejects an invalid structured response envelope: %s",
+    async (_label, payload) => {
+      const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(payload));
+
+      await expect(
+        testTextProvider(
+          {
+            baseUrl: "https://example.test/v1",
+            apiKey: "top-secret",
+            model: "text-model",
+            timeoutMs: 5000,
+          },
+          fetchImpl,
+        ),
+      ).resolves.toEqual({
+        ok: false,
+        code: "INVALID_RESPONSE",
+        message: "Text provider connection failed",
+      });
+    },
+  );
+
+  it.each([
+    ["malformed JSON", "{"],
+    ["null", "null"],
+    ["array", "[]"],
+    ["missing ok", "{}"],
+    ["false ok", '{"ok":false}'],
+    ["non-boolean ok", '{"ok":"true"}'],
+    ["extra property", '{"ok":true,"extra":1}'],
+  ])(
+    "rejects an invalid structured response payload: %s",
+    async (_label, content) => {
+      const fetchImpl = vi.fn().mockResolvedValue(
+        structuredTextResponse(content),
+      );
+
+      await expect(
+        testTextProvider(
+          {
+            baseUrl: "https://example.test/v1",
+            apiKey: "top-secret",
+            model: "text-model",
+            timeoutMs: 5000,
+          },
+          fetchImpl,
+        ),
+      ).resolves.toEqual({
+        ok: false,
+        code: "INVALID_RESPONSE",
+        message: "Text provider connection failed",
+      });
+    },
+  );
+
+  it.each([
     "application/json",
     "application/json; charset=utf-8",
     "application/vnd.openai.response+json; charset=UTF-8",
   ])("accepts compatible JSON response content types: %s", async (contentType) => {
     const fetchImpl = vi.fn().mockResolvedValue(
       new Response(
-        JSON.stringify({ data: [{ id: "text-model" }] }),
+        JSON.stringify({ choices: [{ message: { content: '{"ok":true}' } }] }),
         { headers: { "content-type": contentType } },
       ),
     );
@@ -138,7 +246,7 @@ describe("provider connection probes", () => {
       const headers = contentType ? { "content-type": contentType } : undefined;
       const fetchImpl = vi.fn().mockResolvedValue(
         new Response(
-          JSON.stringify({ data: [{ id: "text-model" }] }),
+          JSON.stringify({ choices: [{ message: { content: '{"ok":true}' } }] }),
           { headers },
         ),
       );
@@ -257,7 +365,7 @@ describe("provider connection probes", () => {
   });
 
   it("does not delegate bounded parsing to Response.json", async () => {
-    const response = jsonResponse({ data: [{ id: "text-model" }] });
+    const response = structuredTextResponse();
     const jsonSpy = vi.spyOn(response, "json").mockRejectedValue(
       new Error("Response.json must not read an unbounded body"),
     );
@@ -277,32 +385,41 @@ describe("provider connection probes", () => {
     expect(jsonSpy).not.toHaveBeenCalled();
   });
 
-  it.each([302, 401])("cancels an HTTP %s error body without reading it", async (status) => {
-    const { response, cancel } = streamingResponse(
-      [new TextEncoder().encode("provider error with secret details")],
-      { "content-type": "text/plain" },
-    );
-    const fetchImpl = vi.fn().mockResolvedValue(
-      new Response(response.body, { status, headers: response.headers }),
-    );
+  it.each([
+    { status: 302, failure: "redirect response" },
+    { status: 400, failure: "unsupported structured output" },
+    { status: 401, failure: "authentication failure" },
+    { status: 404, failure: "model failure" },
+    { status: 429, failure: "quota failure" },
+  ])(
+    "cancels an HTTP $status $failure body without reading it",
+    async ({ status }) => {
+      const { response, cancel } = streamingResponse(
+        [new TextEncoder().encode("provider error with secret details")],
+        { "content-type": "text/plain" },
+      );
+      const fetchImpl = vi.fn().mockResolvedValue(
+        new Response(response.body, { status, headers: response.headers }),
+      );
 
-    await expect(
-      testTextProvider(
-        {
-          baseUrl: "https://example.test/v1",
-          apiKey: "top-secret",
-          model: "text-model",
-          timeoutMs: 5000,
-        },
-        fetchImpl,
-      ),
-    ).resolves.toEqual({
-      ok: false,
-      code: `HTTP_${status}`,
-      message: "Text provider connection failed",
-    });
-    expect(cancel).toHaveBeenCalledTimes(1);
-  });
+      await expect(
+        testTextProvider(
+          {
+            baseUrl: "https://example.test/v1",
+            apiKey: "top-secret",
+            model: "text-model",
+            timeoutMs: 5000,
+          },
+          fetchImpl,
+        ),
+      ).resolves.toEqual({
+        ok: false,
+        code: `HTTP_${status}`,
+        message: "Text provider connection failed",
+      });
+      expect(cancel).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("returns safe generic HTTP, timeout, and network errors without secrets", async () => {
     const httpFetch = vi.fn().mockResolvedValue(jsonResponse({}, 401));

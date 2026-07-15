@@ -248,6 +248,40 @@ async function fetchProvider(
   }
 }
 
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasSuccessfulStructuredTextPayload(value: unknown): boolean {
+  if (!isJsonObject(value) || !Array.isArray(value.choices)) {
+    return false;
+  }
+
+  const choice = value.choices[0];
+  if (!isJsonObject(choice) || !isJsonObject(choice.message)) {
+    return false;
+  }
+
+  const { content, refusal } = choice.message;
+  if (
+    typeof content !== "string" ||
+    (refusal !== undefined && refusal !== null && refusal !== "")
+  ) {
+    return false;
+  }
+
+  try {
+    const structured = JSON.parse(content) as unknown;
+    return (
+      isJsonObject(structured) &&
+      Object.keys(structured).length === 1 &&
+      structured.ok === true
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function testTextProvider(
   input: TextProviderSettingsInput,
   fetchImpl: FetchImplementation = fetch,
@@ -255,11 +289,36 @@ export async function testTextProvider(
   const settings = textProviderSettingsSchema.parse(input);
   const response = await fetchProvider(
     "Text",
-    endpoint(settings.baseUrl, "/models"),
+    endpoint(settings.baseUrl, "/chat/completions"),
     settings.apiKey,
     settings.timeoutMs,
-    "GET",
-    undefined,
+    "POST",
+    {
+      model: settings.model,
+      messages: [
+        {
+          role: "user",
+          content: 'Return exactly {"ok":true}.',
+        },
+      ],
+      response_format: {
+        type: "json_schema",
+        json_schema: {
+          name: "provider_connection_test",
+          strict: true,
+          schema: {
+            type: "object",
+            properties: {
+              ok: { type: "boolean", const: true },
+            },
+            required: ["ok"],
+            additionalProperties: false,
+          },
+        },
+      },
+      temperature: 0,
+      max_tokens: 8,
+    },
     fetchImpl,
   );
   if (!(response instanceof Response)) {
@@ -271,14 +330,7 @@ export async function testTextProvider(
       response,
       providerResponseBodyLimits.text,
     );
-    if (!bounded.ok) {
-      return failed("Text", "INVALID_RESPONSE");
-    }
-    const payload = bounded.value as { data?: Array<{ id?: unknown }> };
-    if (
-      !Array.isArray(payload.data) ||
-      !payload.data.some((model) => model?.id === settings.model)
-    ) {
+    if (!bounded.ok || !hasSuccessfulStructuredTextPayload(bounded.value)) {
       return failed("Text", "INVALID_RESPONSE");
     }
     return { ok: true, model: settings.model };
