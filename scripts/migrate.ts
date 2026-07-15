@@ -1,14 +1,12 @@
 import { mkdirSync } from "node:fs";
-import path from "node:path";
 import { createDatabase } from "../src/modules/db/client";
 import { migrateDatabase } from "../src/modules/db/migrate";
+import { createRuntimePaths } from "../src/modules/runtime/paths";
 
-const dataDirectory = path.join(process.cwd(), "data");
-mkdirSync(dataDirectory, { recursive: true });
+const paths = createRuntimePaths();
+mkdirSync(paths.dataDirectory, { recursive: true });
 
-const database = createDatabase(
-  path.join(dataDirectory, "wechat-publisher.db"),
-);
+const database = createDatabase(paths.databasePath);
 
 try {
   migrateDatabase(database);

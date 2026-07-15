@@ -16,3 +16,5 @@ coverage/
 # Local WeChat Publisher runtime state
 data/
 playwright-profile/
+
+.playwright-runtime/

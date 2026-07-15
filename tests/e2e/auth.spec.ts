@@ -1,27 +1,14 @@
-import { rm, stat } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { loginAsAdmin } from "./helpers/auth";
+import { e2eRuntimePaths } from "./runtime";
 
-const dataDirectory = join(process.cwd(), "data");
-const runtimeFiles = [
-  "app.db",
-  "app.db-shm",
-  "app.db-wal",
-  "machine.key",
-  "session.key",
-];
 const password = "test administrator password";
+const nextPassword = "updated administrator password";
+const runtime = e2eRuntimePaths("auth");
 
-test.describe.serial("administrator authentication", () => {
-  test.beforeAll(async () => {
-    await Promise.all(
-      runtimeFiles.map((file) =>
-        rm(join(dataDirectory, file), { force: true }),
-      ),
-    );
-  });
-
+test.describe("administrator authentication", () => {
   test("bootstraps, logs out, changes the password, and rejects a second bootstrap", async ({
     page,
     request,
@@ -30,6 +17,13 @@ test.describe.serial("administrator authentication", () => {
     await expect(
       page.getByRole("heading", { name: "把今天的内容工作放在一处" }),
     ).toBeVisible();
+
+    await expect(readFile(runtime.ownerMarkerPath, "utf8")).resolves.toBe(
+      runtime.ownerMarker,
+    );
+    await expect(
+      stat(join(runtime.dataDirectory, "app.db")),
+    ).resolves.toBeTruthy();
 
     const sessionCookie = (await page.context().cookies()).find(
       (cookie) => cookie.name === "wp_session",
@@ -40,12 +34,12 @@ test.describe.serial("administrator authentication", () => {
       secure: false,
       path: "/",
     });
-    expect((await stat(join(dataDirectory, "machine.key"))).mode & 0o777).toBe(
-      0o600,
-    );
-    expect((await stat(join(dataDirectory, "session.key"))).mode & 0o777).toBe(
-      0o600,
-    );
+    expect(
+      (await stat(join(runtime.dataDirectory, "machine.key"))).mode & 0o777,
+    ).toBe(0o600);
+    expect(
+      (await stat(join(runtime.dataDirectory, "session.key"))).mode & 0o777,
+    ).toBe(0o600);
 
     const secondBootstrap = await request.post("/api/auth/bootstrap", {
       data: { password: "another secure password" },
@@ -62,7 +56,6 @@ test.describe.serial("administrator authentication", () => {
 
     await loginAsAdmin(page, password);
 
-    const nextPassword = "updated administrator password";
     const changePassword = await page.request.post(
       "/api/auth/change-password",
       {
@@ -83,6 +76,9 @@ test.describe.serial("administrator authentication", () => {
     await page.getByLabel("管理员密码", { exact: true }).fill(nextPassword);
     await page.getByRole("button", { name: "登录" }).click();
     await expect(page).toHaveURL("/");
+    await expect(readFile(runtime.ownerMarkerPath, "utf8")).resolves.toBe(
+      runtime.ownerMarker,
+    );
   });
 
   test("redirects a forged session cookie and clears it", async ({
@@ -94,7 +90,7 @@ test.describe.serial("administrator authentication", () => {
       {
         name: "wp_session",
         value: "forged-session-token",
-        url: "http://127.0.0.1:3000",
+        url: runtime.baseURL,
       },
     ]);
 
@@ -103,5 +99,8 @@ test.describe.serial("administrator authentication", () => {
     expect(
       (await context.cookies()).find((cookie) => cookie.name === "wp_session"),
     ).toBeUndefined();
+    await expect(readFile(runtime.ownerMarkerPath, "utf8")).resolves.toBe(
+      runtime.ownerMarker,
+    );
   });
 });

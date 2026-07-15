@@ -1,14 +1,8 @@
 import { randomBytes } from "node:crypto";
-import {
-  chmod,
-  link,
-  mkdir,
-  open,
-  readFile,
-  rm,
-} from "node:fs/promises";
+import { chmod, link, mkdir, open, readFile, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { createDatabase, type AppDatabase } from "../db/client";
+import { createRuntimePaths } from "../runtime/paths";
 import { migrateDatabase } from "../db/migrate";
 import { loadOrCreateMachineKey } from "../security/machine-key";
 import { createAdminRepository } from "./repository";
@@ -117,20 +111,20 @@ function loadApplicationDatabase(databasePath: string): AppDatabase {
 }
 
 export async function createServerAuthContext(): Promise<ServerAuthContext> {
-  const dataDirectory = join(process.cwd(), "data");
-  await mkdir(dataDirectory, { recursive: true });
+  const paths = createRuntimePaths();
+  await mkdir(paths.dataDirectory, { recursive: true });
 
-  const databasePath = join(dataDirectory, "app.db");
-  const machineKeyPath = join(dataDirectory, "machine.key");
-  const sessionKeyPath = join(dataDirectory, "session.key");
-  const database = loadApplicationDatabase(databasePath);
-  const sessionSecret = await loadOrCreateSessionKey(sessionKeyPath);
+  const database = loadApplicationDatabase(paths.databasePath);
+  const sessionSecret = await loadOrCreateSessionKey(paths.sessionKeyPath);
 
-  await loadOrCreateMachineKey(machineKeyPath);
+  await loadOrCreateMachineKey(paths.machineKeyPath);
 
   return {
     database,
-    auth: createAuthService(database, { sessionSecret, machineKeyPath }),
+    auth: createAuthService(database, {
+      sessionSecret,
+      machineKeyPath: paths.machineKeyPath,
+    }),
     async verifySession(token: string) {
       const session = await verifySessionToken(token, sessionSecret);
       const administrator = await createAdminRepository(database).getById(

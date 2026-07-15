@@ -9,6 +9,7 @@ import {
   rm,
 } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { createRuntimePaths } from "../runtime/paths";
 
 const ownerFileName = "owner.json";
 const ownerDirectoryMode = 0o700;
@@ -70,8 +71,11 @@ function quarantinePath(path: string, identity: string): string {
   return join(dirname(path), `.${basename(path)}.quarantine.${identity}`);
 }
 
-export function applicationLockPath(cwd = process.cwd()): string {
-  return join(cwd, "data", "application.lock");
+export function applicationLockPath(
+  cwd = process.cwd(),
+  environment: Record<string, string | undefined> = process.env,
+): string {
+  return createRuntimePaths({ cwd, environment }).applicationLockPath;
 }
 
 export type ApplicationLockOwner = {

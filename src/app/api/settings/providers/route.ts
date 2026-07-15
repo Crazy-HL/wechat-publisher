@@ -1,7 +1,7 @@
-import { join } from "node:path";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createServerAuthContext } from "@/modules/auth/server-context";
+import { createRuntimePaths } from "@/modules/runtime/paths";
 import { createMachineSettingsService } from "@/modules/settings/bootstrap";
 import type { SettingsService } from "@/modules/settings/service";
 import {
@@ -11,10 +11,6 @@ import {
   textProviderPublicSettingsSchema,
   textProviderSettingsSchema,
 } from "@/modules/settings/schemas";
-
-const config = {
-  machineKeyPath: join(process.cwd(), "data", "machine.key"),
-};
 
 const textNamespace = "ai.text";
 const imageNamespace = "ai.image";
@@ -52,7 +48,10 @@ function publicImageSettings(settings: unknown, hasApiKey: boolean) {
 
 async function createProviderSettingsService() {
   const { database } = await createServerAuthContext();
-  return createMachineSettingsService(database, config.machineKeyPath);
+  return createMachineSettingsService(
+    database,
+    createRuntimePaths().machineKeyPath,
+  );
 }
 
 async function loadTextSettings(service: SettingsService) {

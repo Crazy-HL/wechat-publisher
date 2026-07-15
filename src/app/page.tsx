@@ -1,37 +1,12 @@
-import { join } from "node:path";
 import Link from "next/link";
 import { AppShell } from "@/components/app-shell";
 import { createServerAuthContext } from "@/modules/auth/server-context";
 import { createBrandService } from "@/modules/brand/service";
+import { createRuntimePaths } from "@/modules/runtime/paths";
 import { createMachineSettingsService } from "@/modules/settings/bootstrap";
-import {
-  imageProviderPublicSettingsSchema,
-  textProviderPublicSettingsSchema,
-} from "@/modules/settings/schemas";
-import type { SettingsService } from "@/modules/settings/service";
+import { providerIsConfigured } from "@/modules/settings/completion";
 
 export const dynamic = "force-dynamic";
-
-const machineKeyPath = join(process.cwd(), "data", "machine.key");
-
-async function providerIsConfigured(
-  service: SettingsService,
-  namespace: "ai.text" | "ai.image",
-): Promise<boolean> {
-  try {
-    const [settings, apiKey] = await Promise.all([
-      service.getJson<unknown>(namespace, "settings"),
-      service.getSecret(namespace, "apiKey"),
-    ]);
-    const schema =
-      namespace === "ai.text"
-        ? textProviderPublicSettingsSchema
-        : imageProviderPublicSettingsSchema;
-    return schema.safeParse(settings).success && apiKey !== null;
-  } catch {
-    return false;
-  }
-}
 
 async function loadSetupState() {
   try {
@@ -39,7 +14,7 @@ async function loadSetupState() {
     const brand = await createBrandService(database).getActive();
     const settings = await createMachineSettingsService(
       database,
-      machineKeyPath,
+      createRuntimePaths().machineKeyPath,
     );
     const [text, image] = await Promise.all([
       providerIsConfigured(settings, "ai.text"),

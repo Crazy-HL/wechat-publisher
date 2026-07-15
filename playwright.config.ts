@@ -1,15 +1,12 @@
 import { defineConfig } from "@playwright/test";
+import { e2eTopology } from "./tests/e2e/runtime";
 
 export default defineConfig({
   testDir: "./tests/e2e",
-  workers: 1,
+  workers: e2eTopology.workers,
   use: {
-    baseURL: "http://127.0.0.1:3000",
     trace: "retain-on-failure",
   },
-  webServer: {
-    command: "npm run dev",
-    url: "http://127.0.0.1:3000",
-    reuseExistingServer: !process.env.CI,
-  },
+  projects: e2eTopology.projects,
+  webServer: e2eTopology.webServer,
 });

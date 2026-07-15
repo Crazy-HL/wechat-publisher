@@ -28,9 +28,13 @@ describe("createServerAuthContext", () => {
     ).href;
     const script = `import(${JSON.stringify(moduleUrl)}).then(({ createServerAuthContext }) => createServerAuthContext()).then(() => process.exit(0));`;
 
-    await execFileAsync(join(projectRoot, "node_modules/.bin/tsx"), ["-e", script], {
-      cwd: directory,
-    });
+    await execFileAsync(
+      join(projectRoot, "node_modules/.bin/tsx"),
+      ["-e", script],
+      {
+        cwd: directory,
+      },
+    );
 
     await expect(stat(join(directory, "data"))).resolves.toMatchObject({
       isDirectory: expect.any(Function),
@@ -42,5 +46,44 @@ describe("createServerAuthContext", () => {
     await expect(
       stat(join(directory, "data", "session.key")),
     ).resolves.toBeTruthy();
+  });
+  it("uses the configured runtime directory for database and key files", async () => {
+    const projectRoot = process.cwd();
+    const directory = await mkdtemp(
+      join(tmpdir(), "wechat-publisher-configured-start-"),
+    );
+    const runtimeDirectory = join(directory, "isolated-runtime");
+    cleanups.push(() => rm(directory, { recursive: true, force: true }));
+
+    const moduleUrl = pathToFileURL(
+      join(projectRoot, "src/modules/auth/server-context.ts"),
+    ).href;
+    const script = `import(${JSON.stringify(moduleUrl)}).then(({ createServerAuthContext }) => createServerAuthContext()).then(() => process.exit(0));`;
+
+    await execFileAsync(
+      join(projectRoot, "node_modules/.bin/tsx"),
+      ["-e", script],
+      {
+        cwd: directory,
+        env: {
+          ...process.env,
+          WECHAT_PUBLISHER_DATA_DIR: runtimeDirectory,
+        },
+      },
+    );
+
+    await expect(stat(runtimeDirectory)).resolves.toMatchObject({
+      isDirectory: expect.any(Function),
+    });
+    await expect(stat(join(runtimeDirectory, "app.db"))).resolves.toBeTruthy();
+    await expect(
+      stat(join(runtimeDirectory, "machine.key")),
+    ).resolves.toBeTruthy();
+    await expect(
+      stat(join(runtimeDirectory, "session.key")),
+    ).resolves.toBeTruthy();
+    await expect(stat(join(directory, "data"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
   });
 });

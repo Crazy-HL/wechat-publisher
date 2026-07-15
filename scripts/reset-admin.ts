@@ -1,13 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { createDatabase } from "../src/modules/db/client";
 import { migrateDatabase } from "../src/modules/db/migrate";
 import { resetAdministratorPassword } from "../src/modules/auth/reset";
+import { createRuntimePaths } from "../src/modules/runtime/paths";
 import {
   acquireApplicationLock,
-  applicationLockPath,
   type ApplicationLock,
 } from "../src/modules/auth/application-lock";
 
@@ -272,9 +272,10 @@ function createTerminalPrompt(): ResetAdminPrompt {
       process.stdout.write(`${message}\n`);
     },
     async confirm(message) {
-      return (await readVisibleLine(`${message} [y/N] `))
-        .trim()
-        .toLowerCase() === "y";
+      return (
+        (await readVisibleLine(`${message} [y/N] `)).trim().toLowerCase() ===
+        "y"
+      );
     },
     readLine(message) {
       return readVisibleLine(message);
@@ -298,13 +299,13 @@ async function resetFromPaths(
 }
 
 async function main() {
-  const dataDirectory = join(process.cwd(), "data");
+  const paths = createRuntimePaths();
   await runResetAdminCli({
-    databasePath: join(dataDirectory, "app.db"),
-    machineKeyPath: join(dataDirectory, "machine.key"),
-    sessionKeyPath: join(dataDirectory, "session.key"),
+    databasePath: paths.databasePath,
+    machineKeyPath: paths.machineKeyPath,
+    sessionKeyPath: paths.sessionKeyPath,
     prompt: createTerminalPrompt(),
-    acquireLock: () => acquireApplicationLock(applicationLockPath()),
+    acquireLock: () => acquireApplicationLock(paths.applicationLockPath),
     reset: resetFromPaths,
   });
 }

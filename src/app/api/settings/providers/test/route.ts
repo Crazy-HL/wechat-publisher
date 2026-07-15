@@ -1,7 +1,7 @@
-import { join } from "node:path";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createServerAuthContext } from "@/modules/auth/server-context";
+import { createRuntimePaths } from "@/modules/runtime/paths";
 import { createMachineSettingsService } from "@/modules/settings/bootstrap";
 import {
   testImageProvider,
@@ -14,10 +14,6 @@ import {
   textProviderPublicSettingsSchema,
   textProviderSettingsSchema,
 } from "@/modules/settings/schemas";
-
-const config = {
-  machineKeyPath: join(process.cwd(), "data", "machine.key"),
-};
 
 const apiKey = "apiKey";
 const textInputSchema = textProviderPublicSettingsSchema.extend({
@@ -37,7 +33,7 @@ export async function POST(request: Request) {
     const { database } = await createServerAuthContext();
     const service = await createMachineSettingsService(
       database,
-      config.machineKeyPath,
+      createRuntimePaths().machineKeyPath,
     );
     const namespace = input.kind === "text" ? "ai.text" : "ai.image";
     const storedApiKey =
