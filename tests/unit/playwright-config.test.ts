@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createRuntimePaths } from "@/modules/runtime/paths";
@@ -6,6 +7,9 @@ import { e2eRuntimePaths, e2eTopology } from "../e2e/runtime";
 describe("Playwright runtime isolation", () => {
   it("runs auth and settings against independent non-reused servers", () => {
     expect(e2eTopology.workers).toBe(2);
+    expect(e2eTopology.outputDir).toBe(
+      resolve(process.cwd(), ".playwright-runtime", "results"),
+    );
     expect(e2eTopology.projects.map((project) => project.name)).toEqual([
       "auth",
       "settings",
@@ -47,9 +51,20 @@ describe("Playwright runtime isolation", () => {
     ]);
     expect(auth.rootDirectory).not.toBe(settings.rootDirectory);
     for (const runtime of [auth, settings]) {
+      expect(runtime.appDirectory).toBe(join(runtime.rootDirectory, "app"));
       expect(runtime.dataDirectory).toBe(join(runtime.rootDirectory, "data"));
-      expect(runtime.nextDirectory).toBe(join(runtime.rootDirectory, "next"));
+      expect(runtime.nextDirectory).toBe(join(runtime.appDirectory, ".next"));
       expect(runtime.dataDirectory).not.toBe(productDataDirectory);
     }
+  });
+
+  it("runs Playwright through the checkout-auditing suite wrapper", async () => {
+    const packageJson = JSON.parse(
+      await readFile(join(process.cwd(), "package.json"), "utf8"),
+    ) as { scripts: Record<string, string> };
+
+    expect(packageJson.scripts["test:e2e"]).toBe(
+      "tsx tests/e2e/run-suite.ts",
+    );
   });
 });

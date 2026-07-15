@@ -1,7 +1,11 @@
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runApplication } from "../../scripts/run-app";
+import {
+  prepareIsolatedE2EProject,
+  removeIsolatedE2ERoot,
+} from "./project-root";
 import { e2eRuntimePaths, type E2EProjectName } from "./runtime";
 
 function parseProjectName(value: string | undefined): E2EProjectName {
@@ -16,22 +20,27 @@ function parseProjectName(value: string | undefined): E2EProjectName {
 export async function runIsolatedE2EServer(
   projectName: E2EProjectName,
 ): Promise<number> {
-  const runtime = e2eRuntimePaths(projectName);
-  await rm(runtime.rootDirectory, { recursive: true, force: true });
+  const checkoutRoot = process.cwd();
+  const runtime = e2eRuntimePaths(projectName, checkoutRoot);
+  await removeIsolatedE2ERoot(runtime.rootDirectory);
   await mkdir(runtime.rootDirectory, { recursive: true });
+  await prepareIsolatedE2EProject(runtime, checkoutRoot);
   await writeFile(runtime.ownerMarkerPath, runtime.ownerMarker, "utf8");
 
   process.env.WECHAT_PUBLISHER_DATA_DIR = runtime.dataDirectory;
+  process.env.WECHAT_PUBLISHER_NEXT_PROJECT_ROOT = checkoutRoot;
   process.env.WECHAT_PUBLISHER_NEXT_DIST_DIR = relative(
-    process.cwd(),
+    runtime.appDirectory,
     runtime.nextDirectory,
   );
   process.env.PORT = String(runtime.port);
+  process.chdir(runtime.appDirectory);
 
   try {
     return await runApplication("dev");
   } finally {
-    await rm(runtime.rootDirectory, { recursive: true, force: true });
+    process.chdir(checkoutRoot);
+    await removeIsolatedE2ERoot(runtime.rootDirectory);
   }
 }
 

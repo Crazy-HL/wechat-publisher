@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:e2e": "playwright test",
+    "test:e2e": "tsx tests/e2e/run-suite.ts",
     "admin:reset": "tsx scripts/reset-admin.ts"
   },
   "dependencies": {
