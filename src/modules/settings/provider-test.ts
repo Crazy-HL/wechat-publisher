@@ -1,3 +1,4 @@
+import { z } from "zod";
 import {
   imageProviderSettingsSchema,
   textProviderSettingsSchema,
@@ -21,6 +22,9 @@ type FetchImplementation = (
   input: RequestInfo | URL,
   init?: RequestInit,
 ) => Promise<Response>;
+
+const imageUrlMetadataSchema = z.string().min(1).pipe(z.url());
+const imageBase64MetadataSchema = z.string().min(1).pipe(z.base64());
 
 function endpoint(baseUrl: string, path: string): string {
   return `${baseUrl.replace(/\/+$/, "")}${path}`;
@@ -150,8 +154,8 @@ export async function testImageProvider(
     const image = payload.data?.[0];
     if (
       !image ||
-      (typeof image.url !== "string" &&
-        typeof image.b64_json !== "string")
+      (!imageUrlMetadataSchema.safeParse(image.url).success &&
+        !imageBase64MetadataSchema.safeParse(image.b64_json).success)
     ) {
       return failed("Image", "INVALID_RESPONSE");
     }

@@ -18,6 +18,18 @@ export const imageProviderSettingsSchema = z.object({
   timeoutMs: z.number().int().min(1000).max(180000).default(90000),
 });
 
+export const textProviderPublicSettingsSchema = textProviderSettingsSchema.omit(
+  { apiKey: true },
+);
+export const imageProviderPublicSettingsSchema =
+  imageProviderSettingsSchema.omit({ apiKey: true });
+
+export const optionalProviderApiKeySchema = z
+  .string()
+  .max(8192)
+  .transform((value) => (value === "" ? undefined : value))
+  .optional();
+
 export type TextProviderSettings = z.infer<
   typeof textProviderSettingsSchema
 >;

@@ -112,31 +112,43 @@ describe("settings service", () => {
 });
 
 describe("provider settings routes", () => {
-  it("returns configured provider metadata without exposing decrypted API keys", async () => {
-    const database = { marker: "database" };
-    const getJson = vi
-      .fn()
-      .mockResolvedValueOnce({
-        baseUrl: "https://text.example.test/v1",
-        model: "text-model",
-        temperature: 0.2,
-        maxOutputTokens: 1200,
-        timeoutMs: 5000,
-      })
-      .mockResolvedValueOnce({
-        baseUrl: "https://image.example.test/v1",
-        model: "image-model",
-        size: "256x256",
-        quality: "standard",
-        timeoutMs: 8000,
-      });
-    const getSecret = vi
-      .fn()
-      .mockResolvedValueOnce("text-secret")
-      .mockResolvedValueOnce("image-secret");
-    const createMachineSettingsService = vi
-      .fn()
-      .mockResolvedValue({ getJson, getSecret });
+  it("selects public provider metadata from encrypted legacy JSON without leaking unknown or secret fields", async () => {
+    const { database, sqlite, cleanup } = createTestDatabase();
+    cleanups.push(() => {
+      cleanup();
+    });
+    const service = createSettingsService(
+      database,
+      new Uint8Array(32).fill(7),
+    );
+    await service.setJson("ai.text", "settings", {
+      baseUrl: "https://text.example.test/v1",
+      model: "text-model",
+      temperature: 0.2,
+      maxOutputTokens: 1200,
+      timeoutMs: 5000,
+      apiKey: "legacy-text-json-secret",
+      extraField: "legacy-text-extra",
+    });
+    await service.setSecret("ai.text", "apiKey", "text-secret");
+    await service.setJson("ai.image", "settings", {
+      baseUrl: "https://image.example.test/v1",
+      model: "image-model",
+      size: "256x256",
+      quality: "standard",
+      timeoutMs: 8000,
+      apiKey: "legacy-image-json-secret",
+      extraField: "legacy-image-extra",
+    });
+    await service.setSecret("ai.image", "apiKey", "image-secret");
+    const encryptedMetadata = sqlite
+      .prepare(
+        "select encrypted_value from encrypted_settings where namespace=? and key=?",
+      )
+      .pluck()
+      .get("ai.text", "settings") as string;
+    expect(encryptedMetadata).not.toContain("legacy-text-json-secret");
+    const createMachineSettingsService = vi.fn().mockResolvedValue(service);
     vi.resetModules();
     vi.doMock("@/modules/auth/server-context", () => ({
       createServerAuthContext: vi.fn().mockResolvedValue({ database }),
@@ -174,9 +186,64 @@ describe("provider settings routes", () => {
     });
     expect(JSON.stringify(body)).not.toContain("text-secret");
     expect(JSON.stringify(body)).not.toContain("image-secret");
+    expect(JSON.stringify(body)).not.toContain("legacy-text-json-secret");
+    expect(JSON.stringify(body)).not.toContain("legacy-image-json-secret");
+    expect(body.text).not.toHaveProperty("apiKey");
+    expect(body.text).not.toHaveProperty("extraField");
+    expect(body.image).not.toHaveProperty("apiKey");
+    expect(body.image).not.toHaveProperty("extraField");
 
     vi.doUnmock("@/modules/auth/server-context");
     vi.doUnmock("@/modules/settings/bootstrap");
+  });
+
+  it("treats an explicit blank save API key as absent and preserves the stored key", async () => {
+    const database = { marker: "database" };
+    const service = {
+      getSecret: vi.fn().mockResolvedValue("stored-text-secret"),
+      getJson: vi.fn().mockResolvedValue(null),
+      setSecret: vi.fn().mockResolvedValue(undefined),
+      setJson: vi.fn().mockResolvedValue(undefined),
+    };
+    vi.resetModules();
+    vi.doMock("@/modules/auth/server-context", () => ({
+      createServerAuthContext: vi.fn().mockResolvedValue({ database }),
+    }));
+    vi.doMock("@/modules/settings/bootstrap", () => ({
+      createMachineSettingsService: vi.fn().mockResolvedValue(service),
+    }));
+
+    const { PUT } = await import("@/app/api/settings/providers/route");
+    const response = await PUT(
+      new Request("http://localhost/api/settings/providers", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "text",
+          settings: {
+            baseUrl: "https://text.example.test/v1",
+            apiKey: "",
+            model: "text-model",
+            temperature: 0.4,
+            maxOutputTokens: 2000,
+            timeoutMs: 6000,
+          },
+        }),
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(service.setJson).toHaveBeenCalledWith("ai.text", "settings", {
+      baseUrl: "https://text.example.test/v1",
+      model: "text-model",
+      temperature: 0.4,
+      maxOutputTokens: 2000,
+      timeoutMs: 6000,
+    });
+    expect(service.setSecret).not.toHaveBeenCalled();
+    expect(JSON.stringify(await response.json())).not.toContain(
+      "stored-text-secret",
+    );
   });
 
   it("saves API keys separately from encrypted provider JSON and omits them from responses", async () => {
@@ -273,6 +340,7 @@ describe("provider settings routes", () => {
           kind: "image",
           settings: {
             baseUrl: "https://image.example.test/v1",
+            apiKey: "",
             model: "image-model",
             size: "256x256",
             quality: "standard",

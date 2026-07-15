@@ -137,6 +137,32 @@ describe("provider connection probes", () => {
     });
   });
 
+  it.each([
+    { data: [{ url: "" }] },
+    { data: [{ url: "not-a-valid-url" }] },
+    { data: [{ b64_json: "" }] },
+    { data: [{ b64_json: "%%%not-base64%%%" }] },
+  ])("rejects empty or malformed image response metadata", async (payload) => {
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(payload));
+
+    await expect(
+      testImageProvider(
+        {
+          baseUrl: "https://images.example.test/v1",
+          apiKey: "image-secret",
+          model: "image-model",
+          timeoutMs: 5000,
+        },
+        fetchImpl,
+      ),
+    ).resolves.toEqual({
+      ok: false,
+      code: "INVALID_RESPONSE",
+      message: "Image provider connection failed",
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
   it("rejects an image response without image data using a safe generic error", async () => {
     const fetchImpl = vi.fn().mockResolvedValue(jsonResponse({ data: [{}] }));
 

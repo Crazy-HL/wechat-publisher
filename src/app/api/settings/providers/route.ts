@@ -4,10 +4,11 @@ import { z } from "zod";
 import { createServerAuthContext } from "@/modules/auth/server-context";
 import { createMachineSettingsService } from "@/modules/settings/bootstrap";
 import {
+  imageProviderPublicSettingsSchema,
   imageProviderSettingsSchema,
+  optionalProviderApiKeySchema,
+  textProviderPublicSettingsSchema,
   textProviderSettingsSchema,
-  type ImageProviderSettings,
-  type TextProviderSettings,
 } from "@/modules/settings/schemas";
 
 const config = {
@@ -19,25 +20,33 @@ const imageNamespace = "ai.image";
 const settingsKey = "settings";
 const apiKey = "apiKey";
 
-const textInputSchema = textProviderSettingsSchema.omit({ apiKey: true }).extend({
-  apiKey: z.string().min(1).max(8192).optional(),
+const textInputSchema = textProviderPublicSettingsSchema.extend({
+  apiKey: optionalProviderApiKeySchema,
 });
-const imageInputSchema = imageProviderSettingsSchema
-  .omit({ apiKey: true })
-  .extend({ apiKey: z.string().min(1).max(8192).optional() });
+const imageInputSchema = imageProviderPublicSettingsSchema.extend({
+  apiKey: optionalProviderApiKeySchema,
+});
 const providerInputSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("text"), settings: textInputSchema }),
   z.object({ kind: z.literal("image"), settings: imageInputSchema }),
 ]);
 
-type StoredTextSettings = Omit<TextProviderSettings, "apiKey">;
-type StoredImageSettings = Omit<ImageProviderSettings, "apiKey">;
+function publicTextSettings(settings: unknown, hasApiKey: boolean) {
+  return settings === null
+    ? null
+    : {
+        ...textProviderPublicSettingsSchema.parse(settings),
+        hasApiKey,
+      };
+}
 
-function publicSettings<T extends object>(
-  settings: T | null,
-  hasApiKey: boolean,
-): (T & { hasApiKey: boolean }) | null {
-  return settings ? { ...settings, hasApiKey } : null;
+function publicImageSettings(settings: unknown, hasApiKey: boolean) {
+  return settings === null
+    ? null
+    : {
+        ...imageProviderPublicSettingsSchema.parse(settings),
+        hasApiKey,
+      };
 }
 
 async function loadSettings() {
@@ -47,15 +56,15 @@ async function loadSettings() {
     config.machineKeyPath,
   );
   const [text, textSecret, image, imageSecret] = await Promise.all([
-    service.getJson<StoredTextSettings>(textNamespace, settingsKey),
+    service.getJson<unknown>(textNamespace, settingsKey),
     service.getSecret(textNamespace, apiKey),
-    service.getJson<StoredImageSettings>(imageNamespace, settingsKey),
+    service.getJson<unknown>(imageNamespace, settingsKey),
     service.getSecret(imageNamespace, apiKey),
   ]);
   return {
     service,
-    text: publicSettings(text, textSecret !== null),
-    image: publicSettings(image, imageSecret !== null),
+    text: publicTextSettings(text, textSecret !== null),
+    image: publicImageSettings(image, imageSecret !== null),
   };
 }
 

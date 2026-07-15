@@ -8,7 +8,10 @@ import {
   testTextProvider,
 } from "@/modules/settings/provider-test";
 import {
+  imageProviderPublicSettingsSchema,
   imageProviderSettingsSchema,
+  optionalProviderApiKeySchema,
+  textProviderPublicSettingsSchema,
   textProviderSettingsSchema,
 } from "@/modules/settings/schemas";
 
@@ -17,12 +20,12 @@ const config = {
 };
 
 const apiKey = "apiKey";
-const textInputSchema = textProviderSettingsSchema.omit({ apiKey: true }).extend({
-  apiKey: z.string().min(1).max(8192).optional(),
+const textInputSchema = textProviderPublicSettingsSchema.extend({
+  apiKey: optionalProviderApiKeySchema,
 });
-const imageInputSchema = imageProviderSettingsSchema
-  .omit({ apiKey: true })
-  .extend({ apiKey: z.string().min(1).max(8192).optional() });
+const imageInputSchema = imageProviderPublicSettingsSchema.extend({
+  apiKey: optionalProviderApiKeySchema,
+});
 const testInputSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("text"), settings: textInputSchema }),
   z.object({ kind: z.literal("image"), settings: imageInputSchema }),
