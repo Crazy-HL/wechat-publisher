@@ -11,6 +11,8 @@ function createService(
     getSecret: vi.fn().mockResolvedValue(apiKey),
     setJson: vi.fn(),
     setSecret: vi.fn(),
+    saveTextProvider: vi.fn(),
+    saveImageProvider: vi.fn(),
   };
 }
 

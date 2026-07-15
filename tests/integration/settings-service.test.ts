@@ -110,9 +110,185 @@ describe("settings service", () => {
       .get("ai.image", "apiKey") as string;
     expect(encryptedValue).not.toContain("image-secret");
   });
+  it.each([
+    { failingKey: "settings", write: "first" },
+    { failingKey: "apiKey", write: "second" },
+  ])("rolls back provider metadata and secret when the $write transactional write fails", async ({ failingKey, write }) => {
+    const { database, sqlite, cleanup } = createTestDatabase();
+    cleanups.push(() => {
+      cleanup();
+    });
+    const service = createSettingsService(
+      database,
+      new Uint8Array(32).fill(15),
+    );
+    const originalSettings = {
+      baseUrl: "https://old-text.example.test/v1",
+      model: "old-text-model",
+      temperature: 0.2,
+      maxOutputTokens: 1200,
+      timeoutMs: 5000,
+    };
+    await service.setJson("ai.text", "settings", originalSettings);
+    await service.setSecret("ai.text", "apiKey", "old-text-secret");
+    const before = sqlite
+      .prepare(
+        `select key, encrypted_value as encryptedValue
+         from encrypted_settings
+         where namespace = ?
+         order by key`,
+      )
+      .all("ai.text");
+    sqlite.exec(`
+      create temp trigger fail_provider_${write}_write
+      before update of encrypted_value on encrypted_settings
+      when old.namespace = 'ai.text' and old.key = '${failingKey}'
+      begin
+        select raise(abort, 'injected provider write failure');
+      end
+    `);
+
+    await expect(
+      service.saveTextProvider({
+        baseUrl: "https://new-text.example.test/v1",
+        apiKey: "new-text-secret",
+        model: "new-text-model",
+        temperature: 0.4,
+        maxOutputTokens: 2400,
+        timeoutMs: 6000,
+      }),
+    ).rejects.toThrow("injected provider write failure");
+
+    expect(
+      sqlite
+        .prepare(
+          `select key, encrypted_value as encryptedValue
+           from encrypted_settings
+           where namespace = ?
+           order by key`,
+        )
+        .all("ai.text"),
+    ).toEqual(before);
+    await expect(service.getJson("ai.text", "settings")).resolves.toEqual(
+      originalSettings,
+    );
+    await expect(service.getSecret("ai.text", "apiKey")).resolves.toBe(
+      "old-text-secret",
+    );
+  });
+
+  it("preserves the existing provider secret when it is omitted from an atomic metadata save", async () => {
+    const { database, sqlite, cleanup } = createTestDatabase();
+    cleanups.push(() => {
+      cleanup();
+    });
+    const service = createSettingsService(
+      database,
+      new Uint8Array(32).fill(16),
+    );
+    await service.setJson("ai.text", "settings", {
+      baseUrl: "https://old-text.example.test/v1",
+      model: "old-text-model",
+      temperature: 0.2,
+      maxOutputTokens: 1200,
+      timeoutMs: 5000,
+    });
+    await service.setSecret("ai.text", "apiKey", "preserved-text-secret");
+    const secretEnvelopeBefore = sqlite
+      .prepare(
+        "select encrypted_value from encrypted_settings where namespace = ? and key = ?",
+      )
+      .pluck()
+      .get("ai.text", "apiKey");
+
+    const result = await service.saveTextProvider({
+      baseUrl: "http://127.0.0.1:11434/v1",
+      model: "new-text-model",
+      temperature: 0.4,
+      maxOutputTokens: 2400,
+      timeoutMs: 6000,
+    });
+
+    expect(result).toEqual({
+      baseUrl: "http://127.0.0.1:11434/v1",
+      model: "new-text-model",
+      temperature: 0.4,
+      maxOutputTokens: 2400,
+      timeoutMs: 6000,
+      hasApiKey: true,
+    });
+    expect(JSON.stringify(result)).not.toContain("preserved-text-secret");
+    await expect(service.getSecret("ai.text", "apiKey")).resolves.toBe(
+      "preserved-text-secret",
+    );
+    expect(
+      sqlite
+        .prepare(
+          "select encrypted_value from encrypted_settings where namespace = ? and key = ?",
+        )
+        .pluck()
+        .get("ai.text", "apiKey"),
+    ).toBe(secretEnvelopeBefore);
+  });
 });
 
 describe("provider settings routes", () => {
+  it("delegates a guarded provider save to the domain-level atomic operation", async () => {
+    const database = { marker: "database" };
+    const saveTextProvider = vi.fn().mockResolvedValue({
+      baseUrl: "https://text.example.test/v1",
+      model: "text-model",
+      temperature: 0.4,
+      maxOutputTokens: 2000,
+      timeoutMs: 6000,
+      hasApiKey: true,
+    });
+    vi.resetModules();
+    vi.doMock("@/modules/auth/server-context", () => ({
+      createServerAuthContext: vi.fn().mockResolvedValue({ database }),
+    }));
+    vi.doMock("@/modules/settings/bootstrap", () => ({
+      createMachineSettingsService: vi.fn().mockResolvedValue({
+        saveTextProvider,
+      }),
+    }));
+
+    const { PUT } = await import("@/app/api/settings/providers/route");
+    const response = await PUT(
+      new Request("http://localhost/api/settings/providers", {
+        method: "PUT",
+        headers: {
+          host: "localhost",
+          origin: "http://localhost",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          kind: "text",
+          settings: {
+            baseUrl: "https://text.example.test/v1",
+            apiKey: "new-text-secret",
+            model: "text-model",
+            temperature: 0.4,
+            maxOutputTokens: 2000,
+            timeoutMs: 6000,
+          },
+        }),
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(saveTextProvider).toHaveBeenCalledWith({
+      baseUrl: "https://text.example.test/v1",
+      apiKey: "new-text-secret",
+      model: "text-model",
+      temperature: 0.4,
+      maxOutputTokens: 2000,
+      timeoutMs: 6000,
+    });
+    expect(JSON.stringify(await response.json())).not.toContain(
+      "new-text-secret",
+    );
+  });
   it("selects public provider metadata from encrypted legacy JSON without leaking unknown or secret fields", async () => {
     const { database, sqlite, cleanup } = createTestDatabase();
     cleanups.push(() => {
@@ -432,10 +608,14 @@ describe("provider settings routes", () => {
   it("treats an explicit blank save API key as absent and preserves the stored key", async () => {
     const database = { marker: "database" };
     const service = {
-      getSecret: vi.fn().mockResolvedValue("stored-text-secret"),
-      getJson: vi.fn().mockResolvedValue(null),
-      setSecret: vi.fn().mockResolvedValue(undefined),
-      setJson: vi.fn().mockResolvedValue(undefined),
+      saveTextProvider: vi.fn().mockResolvedValue({
+        baseUrl: "https://text.example.test/v1",
+        model: "text-model",
+        temperature: 0.4,
+        maxOutputTokens: 2000,
+        timeoutMs: 6000,
+        hasApiKey: true,
+      }),
     };
     vi.resetModules();
     vi.doMock("@/modules/auth/server-context", () => ({
@@ -469,14 +649,14 @@ describe("provider settings routes", () => {
     );
 
     expect(response.status).toBe(200);
-    expect(service.setJson).toHaveBeenCalledWith("ai.text", "settings", {
+    expect(service.saveTextProvider).toHaveBeenCalledWith({
       baseUrl: "https://text.example.test/v1",
+      apiKey: undefined,
       model: "text-model",
       temperature: 0.4,
       maxOutputTokens: 2000,
       timeoutMs: 6000,
     });
-    expect(service.setSecret).not.toHaveBeenCalled();
     expect(JSON.stringify(await response.json())).not.toContain(
       "stored-text-secret",
     );
@@ -485,10 +665,14 @@ describe("provider settings routes", () => {
   it("saves API keys separately from encrypted provider JSON and omits them from responses", async () => {
     const database = { marker: "database" };
     const service = {
-      getSecret: vi.fn().mockResolvedValue(null),
-      getJson: vi.fn().mockResolvedValue(null),
-      setSecret: vi.fn().mockResolvedValue(undefined),
-      setJson: vi.fn().mockResolvedValue(undefined),
+      saveTextProvider: vi.fn().mockResolvedValue({
+        baseUrl: "https://text.example.test/v1",
+        model: "text-model",
+        temperature: 0.4,
+        maxOutputTokens: 2000,
+        timeoutMs: 6000,
+        hasApiKey: true,
+      }),
     };
     vi.resetModules();
     vi.doMock("@/modules/auth/server-context", () => ({
@@ -522,18 +706,14 @@ describe("provider settings routes", () => {
     );
     const body = await response.json();
 
-    expect(service.setJson).toHaveBeenCalledWith("ai.text", "settings", {
+    expect(service.saveTextProvider).toHaveBeenCalledWith({
       baseUrl: "https://text.example.test/v1",
+      apiKey: "new-text-secret",
       model: "text-model",
       temperature: 0.4,
       maxOutputTokens: 2000,
       timeoutMs: 6000,
     });
-    expect(service.setSecret).toHaveBeenCalledWith(
-      "ai.text",
-      "apiKey",
-      "new-text-secret",
-    );
     expect(JSON.stringify(body)).not.toContain("new-text-secret");
     expect(body).toMatchObject({
       kind: "text",

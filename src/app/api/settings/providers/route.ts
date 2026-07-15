@@ -7,10 +7,9 @@ import { guardMutationRequest } from "@/modules/security/mutation-request";
 import type { SettingsService } from "@/modules/settings/service";
 import {
   imageProviderPublicSettingsSchema,
-  imageProviderSettingsSchema,
-  optionalProviderApiKeySchema,
+  imageProviderSaveSchema,
   textProviderPublicSettingsSchema,
-  textProviderSettingsSchema,
+  textProviderSaveSchema,
 } from "@/modules/settings/schemas";
 
 const textNamespace = "ai.text";
@@ -18,15 +17,9 @@ const imageNamespace = "ai.image";
 const settingsKey = "settings";
 const apiKey = "apiKey";
 
-const textInputSchema = textProviderPublicSettingsSchema.extend({
-  apiKey: optionalProviderApiKeySchema,
-});
-const imageInputSchema = imageProviderPublicSettingsSchema.extend({
-  apiKey: optionalProviderApiKeySchema,
-});
 const providerInputSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("text"), settings: textInputSchema }),
-  z.object({ kind: z.literal("image"), settings: imageInputSchema }),
+  z.object({ kind: z.literal("text"), settings: textProviderSaveSchema }),
+  z.object({ kind: z.literal("image"), settings: imageProviderSaveSchema }),
 ]);
 
 function publicTextSettings(settings: unknown, hasApiKey: boolean) {
@@ -104,42 +97,11 @@ export async function PUT(request: Request) {
   try {
     const input = providerInputSchema.parse(await request.json());
     const service = await createProviderSettingsService();
-    const namespace = input.kind === "text" ? textNamespace : imageNamespace;
-    const storedApiKey =
-      input.settings.apiKey ?? (await service.getSecret(namespace, apiKey));
-    if (!storedApiKey) {
-      throw new Error("Provider API key is required");
-    }
-
-    if (input.kind === "text") {
-      const parsed = textProviderSettingsSchema.parse({
-        ...input.settings,
-        apiKey: storedApiKey,
-      });
-      const { apiKey: secret, ...settings } = parsed;
-      await service.setJson(namespace, settingsKey, settings);
-      if (input.settings.apiKey) {
-        await service.setSecret(namespace, apiKey, secret);
-      }
-      return NextResponse.json({
-        kind: input.kind,
-        settings: { ...settings, hasApiKey: true },
-      });
-    }
-
-    const parsed = imageProviderSettingsSchema.parse({
-      ...input.settings,
-      apiKey: storedApiKey,
-    });
-    const { apiKey: secret, ...settings } = parsed;
-    await service.setJson(namespace, settingsKey, settings);
-    if (input.settings.apiKey) {
-      await service.setSecret(namespace, apiKey, secret);
-    }
-    return NextResponse.json({
-      kind: input.kind,
-      settings: { ...settings, hasApiKey: true },
-    });
+    const settings =
+      input.kind === "text"
+        ? await service.saveTextProvider(input.settings)
+        : await service.saveImageProvider(input.settings);
+    return NextResponse.json({ kind: input.kind, settings });
   } catch {
     return NextResponse.json(
       { error: "Unable to save provider settings" },

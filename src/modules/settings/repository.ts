@@ -5,7 +5,40 @@ export type EncryptedSettingValue = {
   encryptedValue: string;
 };
 
+export type EncryptedSettingWrite = {
+  namespace: string;
+  key: string;
+  encryptedValue: string;
+};
+
 export function createSettingsRepository(database: AppDatabase) {
+  const upsertStatement = database.sqlite.prepare(
+    `insert into encrypted_settings (
+       id, namespace, key, encrypted_value, updated_at
+     ) values (?, ?, ?, ?, ?)
+     on conflict(namespace, key) do update set
+       encrypted_value = excluded.encrypted_value,
+       updated_at = excluded.updated_at`,
+  );
+
+  function runUpsert(write: EncryptedSettingWrite): void {
+    upsertStatement.run(
+      randomUUID(),
+      write.namespace,
+      write.key,
+      write.encryptedValue,
+      Date.now(),
+    );
+  }
+
+  const upsertTransaction = database.sqlite.transaction(
+    (writes: EncryptedSettingWrite[]) => {
+      for (const write of writes) {
+        runUpsert(write);
+      }
+    },
+  );
+
   return {
     async get(
       namespace: string,
@@ -25,16 +58,11 @@ export function createSettingsRepository(database: AppDatabase) {
       key: string,
       encryptedValue: string,
     ): Promise<void> {
-      database.sqlite
-        .prepare(
-          `insert into encrypted_settings (
-             id, namespace, key, encrypted_value, updated_at
-           ) values (?, ?, ?, ?, ?)
-           on conflict(namespace, key) do update set
-             encrypted_value = excluded.encrypted_value,
-             updated_at = excluded.updated_at`,
-        )
-        .run(randomUUID(), namespace, key, encryptedValue, Date.now());
+      runUpsert({ namespace, key, encryptedValue });
+    },
+
+    async upsertManyAtomic(writes: EncryptedSettingWrite[]): Promise<void> {
+      upsertTransaction(writes);
     },
   };
 }

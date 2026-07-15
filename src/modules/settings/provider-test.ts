@@ -23,8 +23,47 @@ type FetchImplementation = (
   init?: RequestInit,
 ) => Promise<Response>;
 
-const imageUrlMetadataSchema = z.string().min(1).pipe(z.url());
+function urlHasCredentials(value: string): boolean {
+  const schemeSeparator = value.indexOf("://");
+  if (schemeSeparator < 0) {
+    return false;
+  }
+  const authority = value
+    .slice(schemeSeparator + 3)
+    .split(/[/?#]/, 1)[0];
+  return authority?.includes("@") === true;
+}
+
+const imageUrlMetadataSchema = z.string().min(1).superRefine((value, context) => {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    context.addIssue({ code: "custom", message: "Invalid image URL" });
+    return;
+  }
+
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    context.addIssue({ code: "custom", message: "Invalid image URL protocol" });
+  }
+  if (
+    url.username ||
+    url.password ||
+    urlHasCredentials(value) ||
+    url.hash ||
+    url.href.includes("#")
+  ) {
+    context.addIssue({ code: "custom", message: "Unsafe image URL" });
+  }
+});
 const maxImageBase64MetadataLength = 16 * 1024 * 1024;
+
+// Connection probes return small metadata. The image allowance includes one
+// bounded base64 field plus JSON structure without permitting an unbounded body.
+export const providerResponseBodyLimits = Object.freeze({
+  text: 64 * 1024,
+  image: maxImageBase64MetadataLength + 64 * 1024,
+});
 
 function isBase64AlphabetCode(code: number): boolean {
   return (
@@ -60,7 +99,99 @@ function isStandardBase64Metadata(value: unknown): value is string {
 }
 
 function endpoint(baseUrl: string, path: string): string {
-  return `${baseUrl.replace(/\/+$/, "")}${path}`;
+  const url = new URL(baseUrl);
+  const basePath = url.pathname.replace(/\/+$/, "");
+  const endpointPath = path.replace(/^\/+/, "");
+  url.pathname = `${basePath}/${endpointPath}`;
+  return url.toString();
+}
+
+function hasJsonContentType(response: Response): boolean {
+  const mediaType = response.headers
+    .get("content-type")
+    ?.split(";", 1)[0]
+    ?.trim()
+    .toLowerCase();
+  return (
+    mediaType === "application/json" ||
+    (mediaType?.startsWith("application/") === true &&
+      mediaType.endsWith("+json"))
+  );
+}
+
+async function cancelResponseBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // Cancellation is best-effort; callers still return a deterministic error.
+  }
+}
+
+type BoundedJsonResult =
+  | { ok: true; value: unknown }
+  | { ok: false };
+
+async function readBoundedJson(
+  response: Response,
+  maxBytes: number,
+): Promise<BoundedJsonResult> {
+  if (!hasJsonContentType(response)) {
+    await cancelResponseBody(response);
+    return { ok: false };
+  }
+
+  const contentLength = response.headers.get("content-length");
+  if (/^\d+$/.test(contentLength ?? "")) {
+    try {
+      if (BigInt(contentLength!) > BigInt(maxBytes)) {
+        await cancelResponseBody(response);
+        return { ok: false };
+      }
+    } catch {
+      await cancelResponseBody(response);
+      return { ok: false };
+    }
+  }
+
+  if (!response.body) {
+    return { ok: false };
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let byteLength = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      byteLength += value.byteLength;
+      if (byteLength > maxBytes) {
+        await reader.cancel();
+        return { ok: false };
+      }
+      chunks.push(value);
+    }
+
+    const body = new Uint8Array(byteLength);
+    let offset = 0;
+    for (const chunk of chunks) {
+      body.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    const json = new TextDecoder("utf-8", { fatal: true }).decode(body);
+    return { ok: true, value: JSON.parse(json) as unknown };
+  } catch {
+    try {
+      await reader.cancel();
+    } catch {
+      // Reading already failed; preserve the safe invalid-response boundary.
+    }
+    return { ok: false };
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 function isTimeoutError(error: unknown): boolean {
@@ -86,20 +217,26 @@ async function fetchProvider(
   url: string,
   apiKey: string,
   timeoutMs: number,
-  body: unknown,
+  method: "GET" | "POST",
+  body: unknown | undefined,
   fetchImpl: FetchImplementation,
 ): Promise<Response | ProviderTestResult> {
   try {
     const response = await fetchImpl(url, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${apiKey}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify(body),
+      method,
+      headers:
+        body === undefined
+          ? { authorization: `Bearer ${apiKey}` }
+          : {
+              authorization: `Bearer ${apiKey}`,
+              "content-type": "application/json",
+            },
+      body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
+      redirect: "error",
     });
     if (!response.ok) {
+      await cancelResponseBody(response);
       return failed(provider, `HTTP_${response.status}`);
     }
     return response;
@@ -118,21 +255,11 @@ export async function testTextProvider(
   const settings = textProviderSettingsSchema.parse(input);
   const response = await fetchProvider(
     "Text",
-    endpoint(settings.baseUrl, "/chat/completions"),
+    endpoint(settings.baseUrl, "/models"),
     settings.apiKey,
     settings.timeoutMs,
-    {
-      model: settings.model,
-      messages: [
-        {
-          role: "user",
-          content: 'Return only this JSON object: {"ok":true}',
-        },
-      ],
-      response_format: { type: "json_object" },
-      temperature: 0,
-      max_tokens: 20,
-    },
+    "GET",
+    undefined,
     fetchImpl,
   );
   if (!(response instanceof Response)) {
@@ -140,15 +267,18 @@ export async function testTextProvider(
   }
 
   try {
-    const payload = (await response.json()) as {
-      choices?: Array<{ message?: { content?: unknown } }>;
-    };
-    const content = payload.choices?.[0]?.message?.content;
-    if (typeof content !== "string") {
+    const bounded = await readBoundedJson(
+      response,
+      providerResponseBodyLimits.text,
+    );
+    if (!bounded.ok) {
       return failed("Text", "INVALID_RESPONSE");
     }
-    const structured = JSON.parse(content) as { ok?: unknown };
-    if (structured.ok !== true) {
+    const payload = bounded.value as { data?: Array<{ id?: unknown }> };
+    if (
+      !Array.isArray(payload.data) ||
+      !payload.data.some((model) => model?.id === settings.model)
+    ) {
       return failed("Text", "INVALID_RESPONSE");
     }
     return { ok: true, model: settings.model };
@@ -167,6 +297,7 @@ export async function testImageProvider(
     endpoint(settings.baseUrl, "/images/generations"),
     settings.apiKey,
     settings.timeoutMs,
+    "POST",
     {
       model: settings.model,
       prompt: "A plain white square.",
@@ -181,7 +312,14 @@ export async function testImageProvider(
   }
 
   try {
-    const payload = (await response.json()) as {
+    const bounded = await readBoundedJson(
+      response,
+      providerResponseBodyLimits.image,
+    );
+    if (!bounded.ok) {
+      return failed("Image", "INVALID_RESPONSE");
+    }
+    const payload = bounded.value as {
       data?: Array<{ url?: unknown; b64_json?: unknown }>;
     };
     const image = payload.data?.[0];

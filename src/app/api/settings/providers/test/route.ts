@@ -9,23 +9,16 @@ import {
   testTextProvider,
 } from "@/modules/settings/provider-test";
 import {
-  imageProviderPublicSettingsSchema,
+  imageProviderSaveSchema,
   imageProviderSettingsSchema,
-  optionalProviderApiKeySchema,
-  textProviderPublicSettingsSchema,
+  textProviderSaveSchema,
   textProviderSettingsSchema,
 } from "@/modules/settings/schemas";
 
 const apiKey = "apiKey";
-const textInputSchema = textProviderPublicSettingsSchema.extend({
-  apiKey: optionalProviderApiKeySchema,
-});
-const imageInputSchema = imageProviderPublicSettingsSchema.extend({
-  apiKey: optionalProviderApiKeySchema,
-});
 const testInputSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("text"), settings: textInputSchema }),
-  z.object({ kind: z.literal("image"), settings: imageInputSchema }),
+  z.object({ kind: z.literal("text"), settings: textProviderSaveSchema }),
+  z.object({ kind: z.literal("image"), settings: imageProviderSaveSchema }),
 ]);
 
 export async function POST(request: Request) {
