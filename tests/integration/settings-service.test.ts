@@ -1,0 +1,304 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createAuthService } from "@/modules/auth/service";
+import { createMachineSettingsService } from "@/modules/settings/bootstrap";
+import { createSettingsRepository } from "@/modules/settings/repository";
+import { createSettingsService } from "@/modules/settings/service";
+import { createTestDatabase } from "../helpers/database";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  while (cleanups.length) {
+    await cleanups.pop()?.();
+  }
+  vi.doUnmock("@/modules/auth/server-context");
+  vi.doUnmock("@/modules/settings/bootstrap");
+  vi.doUnmock("@/modules/settings/provider-test");
+  vi.resetModules();
+});
+
+describe("settings service", () => {
+  it("stores provider keys encrypted and returns decrypted values", async () => {
+    const { database, sqlite, cleanup } = createTestDatabase();
+    cleanups.push(() => {
+      cleanup();
+    });
+    const service = createSettingsService(
+      database,
+      new Uint8Array(32).fill(9),
+    );
+
+    await service.setSecret("ai.text", "apiKey", "sk-local-secret");
+
+    const row = sqlite
+      .prepare(
+        "select encrypted_value from encrypted_settings where namespace=? and key=?",
+      )
+      .get("ai.text", "apiKey") as { encrypted_value: string };
+    expect(row.encrypted_value).toMatch(/^v1\./);
+    expect(row.encrypted_value).not.toContain("sk-local-secret");
+    await expect(service.getSecret("ai.text", "apiKey")).resolves.toBe(
+      "sk-local-secret",
+    );
+  });
+
+  it("encrypts JSON settings and exposes only encrypted repository values", async () => {
+    const { database, sqlite, cleanup } = createTestDatabase();
+    cleanups.push(() => {
+      cleanup();
+    });
+    const service = createSettingsService(
+      database,
+      new Uint8Array(32).fill(3),
+    );
+    const repository = createSettingsRepository(database);
+    const settings = {
+      baseUrl: "https://example.test/v1",
+      model: "text-model",
+      timeoutMs: 5000,
+    };
+
+    await service.setJson("ai.text", "settings", settings);
+
+    const stored = sqlite
+      .prepare(
+        "select encrypted_value from encrypted_settings where namespace=? and key=?",
+      )
+      .get("ai.text", "settings") as { encrypted_value: string };
+    expect(stored.encrypted_value).toMatch(/^v1\./);
+    expect(stored.encrypted_value).not.toContain(settings.baseUrl);
+    await expect(
+      service.getJson<typeof settings>("ai.text", "settings"),
+    ).resolves.toEqual(settings);
+    await expect(repository.get("ai.text", "settings")).resolves.toEqual({
+      encryptedValue: stored.encrypted_value,
+    });
+  });
+
+  it("bootstraps settings by unwrapping the application data key from the machine key", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "wechat-settings-"));
+    const machineKeyPath = join(directory, "machine.key");
+    const { database, sqlite, cleanup } = createTestDatabase();
+    cleanups.push(
+      () => {
+        cleanup();
+      },
+      () => rm(directory, { recursive: true, force: true }),
+    );
+    const auth = createAuthService(database, {
+      sessionSecret: new Uint8Array(32).fill(4),
+      machineKeyPath,
+    });
+    await auth.bootstrap("settings integration password");
+
+    const first = await createMachineSettingsService(database, machineKeyPath);
+    await first.setSecret("ai.image", "apiKey", "image-secret");
+    const second = await createMachineSettingsService(database, machineKeyPath);
+
+    await expect(second.getSecret("ai.image", "apiKey")).resolves.toBe(
+      "image-secret",
+    );
+    const encryptedValue = sqlite
+      .prepare(
+        "select encrypted_value from encrypted_settings where namespace=? and key=?",
+      )
+      .pluck()
+      .get("ai.image", "apiKey") as string;
+    expect(encryptedValue).not.toContain("image-secret");
+  });
+});
+
+describe("provider settings routes", () => {
+  it("returns configured provider metadata without exposing decrypted API keys", async () => {
+    const database = { marker: "database" };
+    const getJson = vi
+      .fn()
+      .mockResolvedValueOnce({
+        baseUrl: "https://text.example.test/v1",
+        model: "text-model",
+        temperature: 0.2,
+        maxOutputTokens: 1200,
+        timeoutMs: 5000,
+      })
+      .mockResolvedValueOnce({
+        baseUrl: "https://image.example.test/v1",
+        model: "image-model",
+        size: "256x256",
+        quality: "standard",
+        timeoutMs: 8000,
+      });
+    const getSecret = vi
+      .fn()
+      .mockResolvedValueOnce("text-secret")
+      .mockResolvedValueOnce("image-secret");
+    const createMachineSettingsService = vi
+      .fn()
+      .mockResolvedValue({ getJson, getSecret });
+    vi.resetModules();
+    vi.doMock("@/modules/auth/server-context", () => ({
+      createServerAuthContext: vi.fn().mockResolvedValue({ database }),
+    }));
+    vi.doMock("@/modules/settings/bootstrap", () => ({
+      createMachineSettingsService,
+    }));
+
+    const { GET } = await import("@/app/api/settings/providers/route");
+    const response = await GET();
+    const body = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(createMachineSettingsService).toHaveBeenCalledWith(
+      database,
+      expect.stringMatching(/data\/machine\.key$/),
+    );
+    expect(body).toEqual({
+      text: {
+        baseUrl: "https://text.example.test/v1",
+        model: "text-model",
+        temperature: 0.2,
+        maxOutputTokens: 1200,
+        timeoutMs: 5000,
+        hasApiKey: true,
+      },
+      image: {
+        baseUrl: "https://image.example.test/v1",
+        model: "image-model",
+        size: "256x256",
+        quality: "standard",
+        timeoutMs: 8000,
+        hasApiKey: true,
+      },
+    });
+    expect(JSON.stringify(body)).not.toContain("text-secret");
+    expect(JSON.stringify(body)).not.toContain("image-secret");
+
+    vi.doUnmock("@/modules/auth/server-context");
+    vi.doUnmock("@/modules/settings/bootstrap");
+  });
+
+  it("saves API keys separately from encrypted provider JSON and omits them from responses", async () => {
+    const database = { marker: "database" };
+    const service = {
+      getSecret: vi.fn().mockResolvedValue(null),
+      getJson: vi.fn().mockResolvedValue(null),
+      setSecret: vi.fn().mockResolvedValue(undefined),
+      setJson: vi.fn().mockResolvedValue(undefined),
+    };
+    vi.resetModules();
+    vi.doMock("@/modules/auth/server-context", () => ({
+      createServerAuthContext: vi.fn().mockResolvedValue({ database }),
+    }));
+    vi.doMock("@/modules/settings/bootstrap", () => ({
+      createMachineSettingsService: vi.fn().mockResolvedValue(service),
+    }));
+
+    const { PUT } = await import("@/app/api/settings/providers/route");
+    const response = await PUT(
+      new Request("http://localhost/api/settings/providers", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "text",
+          settings: {
+            baseUrl: "https://text.example.test/v1",
+            apiKey: "new-text-secret",
+            model: "text-model",
+            temperature: 0.4,
+            maxOutputTokens: 2000,
+            timeoutMs: 6000,
+          },
+        }),
+      }),
+    );
+    const body = await response.json();
+
+    expect(service.setJson).toHaveBeenCalledWith("ai.text", "settings", {
+      baseUrl: "https://text.example.test/v1",
+      model: "text-model",
+      temperature: 0.4,
+      maxOutputTokens: 2000,
+      timeoutMs: 6000,
+    });
+    expect(service.setSecret).toHaveBeenCalledWith(
+      "ai.text",
+      "apiKey",
+      "new-text-secret",
+    );
+    expect(JSON.stringify(body)).not.toContain("new-text-secret");
+    expect(body).toMatchObject({
+      kind: "text",
+      settings: { hasApiKey: true, model: "text-model" },
+    });
+  });
+
+  it("tests with a stored key and never persists probe settings or image output", async () => {
+    const database = { marker: "database" };
+    const service = {
+      getSecret: vi.fn().mockResolvedValue("stored-image-secret"),
+      getJson: vi.fn(),
+      setSecret: vi.fn(),
+      setJson: vi.fn(),
+    };
+    const createMachineSettingsService = vi
+      .fn()
+      .mockResolvedValue(service);
+    const testImageProvider = vi
+      .fn()
+      .mockResolvedValue({ ok: true, model: "image-model" });
+    vi.resetModules();
+    vi.doMock("@/modules/auth/server-context", () => ({
+      createServerAuthContext: vi.fn().mockResolvedValue({ database }),
+    }));
+    vi.doMock("@/modules/settings/bootstrap", () => ({
+      createMachineSettingsService,
+    }));
+    vi.doMock("@/modules/settings/provider-test", async () => {
+      const actual = await vi.importActual<
+        typeof import("@/modules/settings/provider-test")
+      >("@/modules/settings/provider-test");
+      return { ...actual, testImageProvider };
+    });
+
+    const { POST } = await import(
+      "@/app/api/settings/providers/test/route"
+    );
+    const response = await POST(
+      new Request("http://localhost/api/settings/providers/test", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "image",
+          settings: {
+            baseUrl: "https://image.example.test/v1",
+            model: "image-model",
+            size: "256x256",
+            quality: "standard",
+            timeoutMs: 5000,
+          },
+        }),
+      }),
+    );
+
+    await expect(response.json()).resolves.toEqual({
+      ok: true,
+      model: "image-model",
+    });
+    expect(testImageProvider).toHaveBeenCalledWith({
+      baseUrl: "https://image.example.test/v1",
+      apiKey: "stored-image-secret",
+      model: "image-model",
+      size: "256x256",
+      quality: "standard",
+      timeoutMs: 5000,
+    });
+    expect(service.setSecret).not.toHaveBeenCalled();
+    expect(service.setJson).not.toHaveBeenCalled();
+
+    vi.doUnmock("@/modules/auth/server-context");
+    vi.doUnmock("@/modules/settings/bootstrap");
+    vi.doUnmock("@/modules/settings/provider-test");
+  });
+});
