@@ -1,11 +1,18 @@
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  mkdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   createE2EProcessRegistry,
   readRegisteredE2EProcesses,
-  registerE2EProcess,
+  registerCurrentE2EProcess,
 } from "../e2e/process-registry";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -22,22 +29,102 @@ async function createRegistry() {
   return { root, suiteToken, registryDirectory };
 }
 
+async function currentRecordTemplate(
+  registryDirectory: string,
+  suiteToken: string,
+) {
+  const registration = registerCurrentE2EProcess({
+    registryDirectory,
+    suiteToken,
+  });
+  const record = JSON.parse(
+    await readFile(registration.recordPath, "utf8"),
+  ) as {
+    version: number;
+    suiteToken: string;
+    pid: number;
+    processGroupId: number;
+    startedAt: string;
+  };
+  registration.unregister();
+  return record;
+}
+
 describe("E2E cooperative process registry", () => {
-  it("atomically registers and unregisters an owned PID and process group", async () => {
+  it("atomically registers only the current process identity and unregisters it", async () => {
     const { registryDirectory, suiteToken } = await createRegistry();
-    const registration = registerE2EProcess({
+    const registration = registerCurrentE2EProcess({
       registryDirectory,
       suiteToken,
-      pid: 12345,
-      processGroupId: 23456,
     });
 
     expect(readRegisteredE2EProcesses(registryDirectory, suiteToken)).toEqual([
-      { pid: 12345, processGroupId: 23456 },
+      {
+        pid: process.pid,
+        processGroupId: expect.any(Number),
+        startedAt: expect.any(String),
+      },
     ]);
 
     registration.unregister();
-    expect(readRegisteredE2EProcesses(registryDirectory, suiteToken)).toEqual([]);
+    expect(readRegisteredE2EProcesses(registryDirectory, suiteToken)).toEqual(
+      [],
+    );
+  });
+
+  it("rejects special PID and process-group identifiers independently", async () => {
+    const { registryDirectory, suiteToken } = await createRegistry();
+    const template = await currentRecordTemplate(registryDirectory, suiteToken);
+    const records = [
+      { ...template, pid: 0 },
+      { ...template, pid: 1 },
+      { ...template, processGroupId: 0 },
+      { ...template, processGroupId: 1 },
+    ];
+    await Promise.all(
+      records.map((record, index) =>
+        writeFile(
+          join(registryDirectory, `${String(index).padStart(32, "a")}.json`),
+          JSON.stringify(record),
+        ),
+      ),
+    );
+
+    expect(readRegisteredE2EProcesses(registryDirectory, suiteToken)).toEqual(
+      [],
+    );
+  });
+
+  it("rejects a record whose PID does not belong to the claimed process group", async () => {
+    const { registryDirectory, suiteToken } = await createRegistry();
+    const template = await currentRecordTemplate(registryDirectory, suiteToken);
+    await writeFile(
+      join(registryDirectory, "b".repeat(32) + ".json"),
+      JSON.stringify({
+        ...template,
+        processGroupId: template.processGroupId + 1,
+      }),
+    );
+
+    expect(readRegisteredE2EProcesses(registryDirectory, suiteToken)).toEqual(
+      [],
+    );
+  });
+
+  it("rejects reused numeric identifiers when the stable process identity changed", async () => {
+    const { registryDirectory, suiteToken } = await createRegistry();
+    const template = await currentRecordTemplate(registryDirectory, suiteToken);
+    await writeFile(
+      join(registryDirectory, "c".repeat(32) + ".json"),
+      JSON.stringify({
+        ...template,
+        startedAt: `${template.startedAt} reused`,
+      }),
+    );
+
+    expect(readRegisteredE2EProcesses(registryDirectory, suiteToken)).toEqual(
+      [],
+    );
   });
 
   it("ignores malformed, wrong-token, unsafe, and symlink records", async () => {
@@ -76,6 +163,8 @@ describe("E2E cooperative process registry", () => {
       symlink(outside, join(registryDirectory, "linked.json")),
     ]);
 
-    expect(readRegisteredE2EProcesses(registryDirectory, suiteToken)).toEqual([]);
+    expect(readRegisteredE2EProcesses(registryDirectory, suiteToken)).toEqual(
+      [],
+    );
   });
 });

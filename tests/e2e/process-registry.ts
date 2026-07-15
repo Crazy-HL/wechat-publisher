@@ -18,10 +18,11 @@ export const e2eProcessRegistryEnvironmentVariable =
 export type RegisteredE2EProcess = {
   pid: number;
   processGroupId: number;
+  startedAt: string;
 };
 
 type RegistryRecord = RegisteredE2EProcess & {
-  version: 1;
+  version: 2;
   suiteToken: string;
 };
 
@@ -35,7 +36,11 @@ function validToken(value: string): boolean {
 }
 
 function validProcessId(value: unknown): value is number {
-  return Number.isSafeInteger(value) && Number(value) > 0;
+  return Number.isSafeInteger(value) && Number(value) > 1;
+}
+
+function validStartedAt(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 8 && value.length <= 128;
 }
 
 function isRegistryRecord(
@@ -45,11 +50,42 @@ function isRegistryRecord(
   if (typeof value !== "object" || value === null) return false;
   const record = value as Partial<RegistryRecord>;
   return (
-    record.version === 1 &&
+    record.version === 2 &&
     record.suiteToken === suiteToken &&
     validProcessId(record.pid) &&
-    validProcessId(record.processGroupId)
+    validProcessId(record.processGroupId) &&
+    validStartedAt(record.startedAt)
   );
+}
+
+export function readE2EProcessIdentity(
+  pid: number,
+): RegisteredE2EProcess | undefined {
+  if (!validProcessId(pid) || process.platform === "win32") return undefined;
+  const result = spawnSync(
+    "ps",
+    ["-o", "pid=,pgid=,stat=,lstart=", "-p", String(pid)],
+    { encoding: "utf8" },
+  );
+  if (result.status !== 0) return undefined;
+  const match = result.stdout.match(/^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.+?)\s*$/);
+  if (!match) return undefined;
+  const [, observedPidValue, processGroupIdValue, state, startedAtValue] =
+    match;
+  const observedPid = Number(observedPidValue);
+  const processGroupId = Number(processGroupIdValue);
+  if (
+    observedPid !== pid ||
+    !validProcessId(processGroupId) ||
+    state.startsWith("Z")
+  ) {
+    return undefined;
+  }
+  return {
+    pid: observedPid,
+    processGroupId,
+    startedAt: startedAtValue.trim().replace(/\s+/g, " "),
+  };
 }
 
 export async function createE2EProcessRegistry(
@@ -62,38 +98,21 @@ export async function createE2EProcessRegistry(
   return registryDirectory;
 }
 
-export function processGroupIdFor(pid: number): number {
-  if (!validProcessId(pid)) throw new Error("Invalid E2E process ID");
-  if (process.platform === "win32") return pid;
-  const result = spawnSync("ps", ["-o", "pgid=", "-p", String(pid)], {
-    encoding: "utf8",
-  });
-  const processGroupId = Number(result.stdout.trim());
-  if (result.status !== 0 || !validProcessId(processGroupId)) {
-    throw new Error(`Unable to determine process group for PID ${pid}`);
-  }
-  return processGroupId;
-}
-
-export function registerE2EProcess(options: {
+function publishE2EProcessRegistration(options: {
   registryDirectory: string;
   suiteToken: string;
-  pid: number;
-  processGroupId: number;
+  identity: RegisteredE2EProcess;
 }): E2EProcessRegistration {
-  if (!validToken(options.suiteToken)) throw new Error("Invalid E2E suite token");
-  if (!validProcessId(options.pid) || !validProcessId(options.processGroupId)) {
-    throw new Error("Invalid E2E process registry record");
-  }
+  if (!validToken(options.suiteToken))
+    throw new Error("Invalid E2E suite token");
   mkdirSync(options.registryDirectory, { recursive: true, mode: 0o700 });
   const identifier = randomBytes(16).toString("hex");
   const temporaryPath = join(options.registryDirectory, `.${identifier}.tmp`);
   const recordPath = join(options.registryDirectory, `${identifier}.json`);
   const record: RegistryRecord = {
-    version: 1,
+    version: 2,
     suiteToken: options.suiteToken,
-    pid: options.pid,
-    processGroupId: options.processGroupId,
+    ...options.identity,
   };
   writeFileSync(temporaryPath, `${JSON.stringify(record)}\n`, {
     encoding: "utf8",
@@ -116,18 +135,24 @@ export function registerE2EProcess(options: {
   };
 }
 
+export function registerCurrentE2EProcess(options: {
+  registryDirectory: string;
+  suiteToken: string;
+}): E2EProcessRegistration {
+  const identity = readE2EProcessIdentity(process.pid);
+  if (!identity) {
+    throw new Error("Unable to capture current E2E process identity");
+  }
+  return publishE2EProcessRegistration({ ...options, identity });
+}
+
 export function registerCurrentE2EProcessFromEnvironment(): E2EProcessRegistration {
   const registryDirectory = process.env[e2eProcessRegistryEnvironmentVariable];
   const suiteToken = process.env[e2eSuiteTokenEnvironmentVariable];
   if (!registryDirectory || !suiteToken) {
     throw new Error("Missing E2E process registry environment");
   }
-  return registerE2EProcess({
-    registryDirectory,
-    suiteToken,
-    pid: process.pid,
-    processGroupId: processGroupIdFor(process.pid),
-  });
+  return registerCurrentE2EProcess({ registryDirectory, suiteToken });
 }
 
 export function readRegisteredE2EProcesses(
@@ -150,7 +175,15 @@ export function readRegisteredE2EProcesses(
       if (!details.isFile() || details.isSymbolicLink()) continue;
       const value: unknown = JSON.parse(readFileSync(path, "utf8"));
       if (!isRegistryRecord(value, suiteToken)) continue;
-      processes.push({ pid: value.pid, processGroupId: value.processGroupId });
+      const liveIdentity = readE2EProcessIdentity(value.pid);
+      if (
+        !liveIdentity ||
+        liveIdentity.processGroupId !== value.processGroupId ||
+        liveIdentity.startedAt !== value.startedAt
+      ) {
+        continue;
+      }
+      processes.push(liveIdentity);
     } catch {
       // A concurrent unregister or malformed record is not ownership evidence.
     }

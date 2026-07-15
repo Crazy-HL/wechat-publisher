@@ -2,6 +2,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import {
   e2eProcessRegistryEnvironmentVariable,
   readRegisteredE2EProcesses,
+  type RegisteredE2EProcess,
 } from "./process-registry";
 import {
   e2eSuiteLockPortEnvironmentVariable,
@@ -29,11 +30,12 @@ export type TerminationController = {
   dispose(): void;
 };
 
-type ProcessRecord = {
+export type ManagedProcessRecord = {
   pid: number;
   parentPid: number;
   processGroupId: number;
   state: string;
+  startedAt: string;
 };
 
 type ManagedProcessTree = {
@@ -62,36 +64,43 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
-function processRecords(): ProcessRecord[] {
+function processRecords(): ManagedProcessRecord[] {
   if (process.platform === "win32") return [];
-  const result = spawnSync(
-    "ps",
-    ["-axo", "pid=,ppid=,pgid=,stat="],
-    { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
-  );
+  const result = spawnSync("ps", ["-axo", "pid=,ppid=,pgid=,stat=,lstart="], {
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
   if (result.status !== 0) return [];
   return result.stdout
     .split("\n")
-    .map((line): ProcessRecord | undefined => {
-      const match = line.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s*$/);
+    .map((line): ManagedProcessRecord | undefined => {
+      const match = line.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+?)\s*$/);
       if (!match) return undefined;
-      const [, pidValue, parentPidValue, processGroupIdValue, state] = match;
+      const [
+        ,
+        pidValue,
+        parentPidValue,
+        processGroupIdValue,
+        state,
+        startedAtValue,
+      ] = match;
       return {
         pid: Number(pidValue),
         parentPid: Number(parentPidValue),
         processGroupId: Number(processGroupIdValue),
         state,
+        startedAt: startedAtValue.trim().replace(/\s+/g, " "),
       };
     })
-    .filter((record): record is ProcessRecord => Boolean(record))
+    .filter((record): record is ManagedProcessRecord => Boolean(record))
     .filter(
       ({ pid, parentPid, processGroupId }) =>
         Number.isSafeInteger(pid) &&
-        pid > 0 &&
+        pid > 1 &&
         Number.isSafeInteger(parentPid) &&
         parentPid >= 0 &&
         Number.isSafeInteger(processGroupId) &&
-        processGroupId > 0,
+        processGroupId > 1,
     );
 }
 
@@ -103,7 +112,9 @@ export function captureAncestorProcessIds(
   initialParent = process.ppid,
 ): number[] {
   const records = processRecords();
-  const parents = new Map(records.map((record) => [record.pid, record.parentPid]));
+  const parents = new Map(
+    records.map((record) => [record.pid, record.parentPid]),
+  );
   const ancestors: number[] = [];
   const observed = new Set<number>();
   let current: number | undefined = initialParent;
@@ -115,10 +126,12 @@ export function captureAncestorProcessIds(
   return ancestors;
 }
 
-export function createTerminationController(options: {
-  parentProcessIds?: number[];
-  parentPollIntervalMs?: number;
-} = {}): TerminationController {
+export function createTerminationController(
+  options: {
+    parentProcessIds?: number[];
+    parentPollIntervalMs?: number;
+  } = {},
+): TerminationController {
   const callbacks = new Set<(signal: NodeJS.Signals) => void>();
   const parentProcessIds =
     options.parentProcessIds ?? captureAncestorProcessIds();
@@ -173,49 +186,162 @@ export function createTerminationController(options: {
   };
 }
 
-function createManagedProcessTree(
-  child: ChildProcess,
-  registryDirectory: string,
-  suiteToken: string,
-): ManagedProcessTree {
-  const knownProcessIds = new Set<number>();
-  const knownProcessGroupIds = new Set<number>();
-  const rootProcessId = child.pid;
-  if (rootProcessId) knownProcessIds.add(rootProcessId);
+export function createManagedProcessOwnershipTracker(rootProcessId: number) {
+  const knownIdentities = new Map<
+    number,
+    Pick<ManagedProcessRecord, "pid" | "processGroupId" | "startedAt">
+  >();
+  let rootIdentity:
+    | Pick<ManagedProcessRecord, "pid" | "processGroupId" | "startedAt">
+    | undefined;
+  let rootCaptureAttempted = false;
 
-  function refresh(records = processRecords()) {
-    if (process.platform === "win32" || !rootProcessId) return;
-    for (const registered of readRegisteredE2EProcesses(
-      registryDirectory,
-      suiteToken,
-    )) {
-      knownProcessIds.add(registered.pid);
-      knownProcessGroupIds.add(registered.processGroupId);
+  function isSameAuthorization(
+    record: Pick<ManagedProcessRecord, "pid" | "processGroupId" | "startedAt">,
+    identity: Pick<
+      ManagedProcessRecord,
+      "pid" | "processGroupId" | "startedAt"
+    >,
+  ) {
+    return (
+      record.pid === identity.pid &&
+      record.processGroupId === identity.processGroupId &&
+      record.startedAt === identity.startedAt
+    );
+  }
+
+  function liveRecords(records: ManagedProcessRecord[]) {
+    return records.filter(
+      (record) =>
+        record.pid > 1 &&
+        record.processGroupId > 1 &&
+        !record.state.startsWith("Z"),
+    );
+  }
+
+  function refresh(
+    records: ManagedProcessRecord[],
+    registeredProcesses: RegisteredE2EProcess[],
+  ) {
+    const currentRecords = liveRecords(records);
+    const currentByPid = new Map(
+      currentRecords.map((record) => [record.pid, record]),
+    );
+
+    for (const [pid, identity] of knownIdentities) {
+      const current = currentByPid.get(pid);
+      if (!current || !isSameAuthorization(current, identity)) {
+        knownIdentities.delete(pid);
+      }
     }
+
+    const currentRoot = currentByPid.get(rootProcessId);
+    if (!rootCaptureAttempted) {
+      rootCaptureAttempted = true;
+      if (currentRoot) {
+        rootIdentity = {
+          pid: currentRoot.pid,
+          processGroupId: currentRoot.processGroupId,
+          startedAt: currentRoot.startedAt,
+        };
+      }
+    }
+    if (
+      currentRoot &&
+      rootIdentity &&
+      isSameAuthorization(currentRoot, rootIdentity)
+    ) {
+      knownIdentities.set(currentRoot.pid, rootIdentity);
+    }
+
+    for (const registered of registeredProcesses) {
+      const current = currentByPid.get(registered.pid);
+      if (
+        current &&
+        current.processGroupId === registered.processGroupId &&
+        current.startedAt === registered.startedAt
+      ) {
+        knownIdentities.set(current.pid, {
+          pid: current.pid,
+          processGroupId: current.processGroupId,
+          startedAt: current.startedAt,
+        });
+      }
+    }
+
     let changed = true;
     while (changed) {
       changed = false;
-      for (const record of records) {
+      const authorizedGroups = new Set<number>();
+      for (const [pid, identity] of knownIdentities) {
+        const current = currentByPid.get(pid);
+        if (current && isSameAuthorization(current, identity)) {
+          authorizedGroups.add(current.processGroupId);
+        }
+      }
+      for (const record of currentRecords) {
+        if (knownIdentities.has(record.pid)) continue;
+        const parentIdentity = knownIdentities.get(record.parentPid);
+        const parent = currentByPid.get(record.parentPid);
         if (
-          knownProcessIds.has(record.pid) ||
-          knownProcessIds.has(record.parentPid) ||
-          knownProcessGroupIds.has(record.processGroupId)
+          (parentIdentity &&
+            parent &&
+            isSameAuthorization(parent, parentIdentity)) ||
+          authorizedGroups.has(record.processGroupId)
         ) {
-          if (!knownProcessIds.has(record.pid)) {
-            knownProcessIds.add(record.pid);
-            changed = true;
-          }
-          if (!knownProcessGroupIds.has(record.processGroupId)) {
-            knownProcessGroupIds.add(record.processGroupId);
-            changed = true;
-          }
+          knownIdentities.set(record.pid, {
+            pid: record.pid,
+            processGroupId: record.processGroupId,
+            startedAt: record.startedAt,
+          });
+          changed = true;
         }
       }
     }
   }
 
+  function verifiedProcessGroupIds(records: ManagedProcessRecord[]) {
+    const currentByPid = new Map(
+      liveRecords(records).map((record) => [record.pid, record]),
+    );
+    const groups = new Set<number>();
+    for (const [pid, identity] of knownIdentities) {
+      const current = currentByPid.get(pid);
+      if (current && isSameAuthorization(current, identity)) {
+        groups.add(current.processGroupId);
+      }
+    }
+    return [...groups];
+  }
+
+  function isAlive(records: ManagedProcessRecord[]) {
+    return verifiedProcessGroupIds(records).length > 0;
+  }
+
+  return { refresh, verifiedProcessGroupIds, isAlive };
+}
+
+function createManagedProcessTree(
+  child: ChildProcess,
+  registryDirectory: string,
+  suiteToken: string,
+): ManagedProcessTree {
+  const rootProcessId = child.pid;
+  const tracker = rootProcessId
+    ? createManagedProcessOwnershipTracker(rootProcessId)
+    : undefined;
+
+  function refresh(records = processRecords()) {
+    if (process.platform === "win32" || !tracker) return records;
+    tracker.refresh(
+      records,
+      readRegisteredE2EProcesses(registryDirectory, suiteToken),
+    );
+    return records;
+  }
+
   refresh();
-  const tracker = setInterval(refresh, 100);
+  const interval = setInterval(refresh, 100);
 
   return {
     signal(signal) {
@@ -224,8 +350,17 @@ function createManagedProcessTree(
         child.kill(signal);
         return;
       }
-      refresh();
-      for (const processGroupId of knownProcessGroupIds) {
+      const records = refresh();
+      for (const processGroupId of tracker?.verifiedProcessGroupIds(records) ??
+        []) {
+        const freshRecords = refresh();
+        if (
+          !tracker
+            ?.verifiedProcessGroupIds(freshRecords)
+            .includes(processGroupId)
+        ) {
+          continue;
+        }
         try {
           process.kill(-processGroupId, signal);
         } catch (error) {
@@ -240,17 +375,11 @@ function createManagedProcessTree(
       if (process.platform === "win32") {
         return child.exitCode === null && child.signalCode === null;
       }
-      const records = processRecords();
-      refresh(records);
-      return records.some(
-        (record) =>
-          (knownProcessIds.has(record.pid) ||
-            knownProcessGroupIds.has(record.processGroupId)) &&
-          !record.state.startsWith("Z"),
-      );
+      const records = refresh();
+      return tracker?.isAlive(records) ?? false;
     },
     dispose() {
-      clearInterval(tracker);
+      clearInterval(interval);
     },
   };
 }
@@ -302,7 +431,9 @@ export async function runManagedChild(
   const suiteToken = options.environment[e2eSuiteTokenEnvironmentVariable];
   const lockPort = options.environment[e2eSuiteLockPortEnvironmentVariable];
   if (!registryDirectory || !suiteToken || !lockPort) {
-    throw new Error("Managed E2E child requires a cooperative process registry");
+    throw new Error(
+      "Managed E2E child requires a cooperative process registry",
+    );
   }
   const child = spawn(childCommand.command, childCommand.arguments, {
     cwd: options.cwd,
@@ -348,23 +479,13 @@ export async function runManagedChild(
     }
 
     if (!(await waitForProcessTreeStop(tree, shutdownGraceMs))) {
-      await stopProcessTree(
-        tree,
-        "SIGTERM",
-        shutdownGraceMs,
-        forceKillGraceMs,
-      );
+      await stopProcessTree(tree, "SIGTERM", shutdownGraceMs, forceKillGraceMs);
     }
     return outcome.result;
   } finally {
     unsubscribe();
     if (tree.isAlive()) {
-      await stopProcessTree(
-        tree,
-        "SIGTERM",
-        shutdownGraceMs,
-        forceKillGraceMs,
-      );
+      await stopProcessTree(tree, "SIGTERM", shutdownGraceMs, forceKillGraceMs);
     }
     tree.dispose();
   }
