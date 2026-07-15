@@ -5,6 +5,10 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import {
+  e2eProcessMarkerEnvironmentVariable,
+  processCommandHasExactEnvironmentMarker,
+} from "../e2e/process-lifecycle";
 
 const cleanups: Array<() => Promise<void>> = [];
 const children: ChildProcess[] = [];
@@ -92,7 +96,109 @@ async function expectNoResidue(checkout: string) {
 
 const describePosix = process.platform === "win32" ? describe.skip : describe;
 
+describe("E2E process marker matching", () => {
+  it("matches only the exact inherited environment token", () => {
+    const marker = "0123456789abcdef";
+    const name = e2eProcessMarkerEnvironmentVariable;
+    expect(
+      processCommandHasExactEnvironmentMarker(
+        `node fixture.js ${name}=${marker} OTHER=value`,
+        marker,
+      ),
+    ).toBe(true);
+    expect(
+      processCommandHasExactEnvironmentMarker(
+        `node fixture.js ${name}=${marker}-suffix OTHER=value`,
+        marker,
+      ),
+    ).toBe(false);
+    expect(
+      processCommandHasExactEnvironmentMarker(
+        `node fixture.js ${name}=prefix-${marker} OTHER=value`,
+        marker,
+      ),
+    ).toBe(false);
+    expect(
+      processCommandHasExactEnvironmentMarker(
+        `node fixture.js OTHER_${name}=${marker} OTHER=value`,
+        marker,
+      ),
+    ).toBe(false);
+  });
+});
+
 describePosix("isolated E2E suite subprocess lifecycle", () => {
+  it("finds and terminates a marker-owned detached server after its managed parent exits immediately", async () => {
+    const harness = await createHarness();
+    const unrelatedControl = join(harness.root, "unrelated-control");
+    await mkdir(unrelatedControl, { recursive: true });
+    const unrelated = spawn(
+      process.execPath,
+      [join(process.cwd(), "tests/fixtures/e2e-detached-server.mjs")],
+      {
+        detached: true,
+        env: {
+          ...process.env,
+          E2E_FIXTURE_CONTROL: unrelatedControl,
+          WECHAT_PUBLISHER_E2E_PROCESS_MARKER: "unrelated-exact-marker",
+        },
+        stdio: "ignore",
+      },
+    );
+    children.push(unrelated);
+    if (!unrelated.pid) throw new Error("Unrelated fixture did not start");
+    fixtureProcessIds.add(unrelated.pid);
+    await waitForFile(join(unrelatedControl, "ready"));
+    const unrelatedPort = Number(
+      await readFile(join(unrelatedControl, "port"), "utf8"),
+    );
+
+    const host = spawn(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        join(process.cwd(), "tests/fixtures/e2e-suite-host.ts"),
+      ],
+      {
+        detached: true,
+        env: {
+          ...process.env,
+          E2E_FIXTURE_CHECKOUT: harness.checkout,
+          E2E_FIXTURE_CONTROL: harness.control,
+          E2E_FIXTURE_LOCK_ROOT: harness.lockRoot,
+          E2E_FIXTURE_EXIT_AFTER_SPAWN: "1",
+        },
+        stdio: "ignore",
+      },
+    );
+    children.push(host);
+    if (!host.pid) throw new Error("Fixture host did not start");
+    const [code, signal] = await once(host, "exit");
+    expect({ code, signal }).toEqual({ code: 0, signal: null });
+
+    const serverPid = Number(
+      await waitForFile(join(harness.control, "server.pid")),
+    );
+    const port = Number(await readFile(join(harness.control, "port"), "utf8"));
+    fixtureProcessIds.add(serverPid);
+    await waitForDead(serverPid);
+    fixtureProcessIds.delete(serverPid);
+    await expectPortClosed(port);
+    await expectNoResidue(harness.checkout);
+
+    expect(isAlive(unrelated.pid)).toBe(true);
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const socket = net.connect({ host: "127.0.0.1", port: unrelatedPort });
+        socket.once("connect", () => {
+          socket.destroy();
+          resolve();
+        });
+        socket.once("error", reject);
+      }),
+    ).resolves.toBeUndefined();
+  });
   it("forwards a foreground process-group interrupt and cleans every owned resource", async () => {
     const harness = await createHarness();
     const host = spawn(

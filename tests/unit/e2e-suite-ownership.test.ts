@@ -1,8 +1,16 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { acquireApplicationLock } from "@/modules/auth/application-lock";
 import {
@@ -68,6 +76,45 @@ describe("E2E suite ownership", () => {
     await expect(stat(e2eRuntimeRoot(checkout))).rejects.toMatchObject({
       code: "ENOENT",
     });
+  });
+
+  it("removes its released quarantine and garbage-collects stale E2E tombstones without touching product locks", async () => {
+    const { checkout, lockRoot } = await createWorkspace();
+    const lockPath = e2eSuiteLockPath(checkout, lockRoot);
+    const productLockPath = join(lockRoot, "product", "application.lock");
+    const productLock = await acquireApplicationLock(productLockPath);
+    await productLock.release();
+    const productEntriesBefore = await readdir(dirname(productLockPath));
+
+    await acquireApplicationLock(lockPath, await exitedProcessId());
+    const first = await acquireE2ESuiteOwnership(checkout, { lockRoot });
+    const entriesWhileOwned = await readdir(dirname(lockPath));
+    expect(
+      entriesWhileOwned.filter((entry) =>
+        entry.startsWith(".suite.lock.quarantine."),
+      ),
+    ).toEqual([]);
+    await first.release();
+
+    for (let iteration = 0; iteration < 4; iteration += 1) {
+      const ownership = await acquireE2ESuiteOwnership(checkout, { lockRoot });
+      await ownership.release();
+    }
+
+    const concurrent = await acquireE2ESuiteOwnership(checkout, { lockRoot });
+    await expect(
+      Promise.all([concurrent.release(), concurrent.release()]),
+    ).resolves.toEqual([undefined, undefined]);
+
+    const entriesAfterRuns = await readdir(dirname(lockPath));
+    expect(
+      entriesAfterRuns.filter((entry) =>
+        entry.startsWith(".suite.lock.quarantine."),
+      ),
+    ).toEqual([]);
+    await expect(readdir(dirname(productLockPath))).resolves.toEqual(
+      productEntriesBefore,
+    );
   });
 
   it("requires the active owner token before a server can use the runtime", async () => {

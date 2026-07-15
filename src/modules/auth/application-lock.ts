@@ -307,6 +307,31 @@ export async function releaseApplicationLock(
   return quarantineObservedApplicationLock(path, observed);
 }
 
+export async function releaseApplicationLockAndRemoveOwnedQuarantine(
+  path: string,
+  ownerToken: string,
+): Promise<boolean> {
+  const observed = await observeApplicationLock(path);
+  if (!observed?.owner || observed.owner.token !== ownerToken) {
+    return false;
+  }
+  if (!(await quarantineObservedApplicationLock(path, observed))) {
+    return false;
+  }
+
+  const quarantinedPath = quarantinePath(path, observed.identity);
+  const quarantined = await observeApplicationLock(quarantinedPath);
+  if (
+    !quarantined?.owner ||
+    quarantined.owner.token !== ownerToken ||
+    !sameObservation(quarantined, observed)
+  ) {
+    throw new Error("Application lock quarantine ownership changed");
+  }
+  await rm(quarantinedPath, { recursive: true, force: true });
+  return true;
+}
+
 function createApplicationLockHandle(
   path: string,
   owner: ApplicationLockOwner,

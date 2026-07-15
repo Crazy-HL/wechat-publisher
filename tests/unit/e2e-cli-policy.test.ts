@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -62,6 +62,9 @@ describe("Playwright CLI argument policy", () => {
       PLAYWRIGHT_BLOB_OUTPUT_DIR: join(root, "escaped-blob"),
       PLAYWRIGHT_JSON_OUTPUT_FILE: join(root, "escaped-json.json"),
       PLAYWRIGHT_JUNIT_OUTPUT_NAME: "escaped-junit.xml",
+      PW_TEST_REPORTER: "html",
+      PLAYWRIGHT_REPORTER: "html",
+      PW_TEST_DEBUG_REPORTERS: "1",
       NO_COLOR: "1",
     };
     for (const [name, value] of Object.entries(unsafeEnvironment)) {
@@ -75,7 +78,9 @@ describe("Playwright CLI argument policy", () => {
           arguments: [
             "-e",
             `const { writeFileSync } = require("node:fs");
+             const { mkdirSync } = require("node:fs");
              const names = ${JSON.stringify(Object.keys(unsafeEnvironment))};
+             if (process.env.PW_TEST_REPORTER) mkdirSync("playwright-report", { recursive: true });
              writeFileSync(process.env.E2E_CAPTURE_PATH, JSON.stringify(Object.fromEntries(names.map((name) => [name, process.env[name] ?? null]))));`,
           ],
           environment: { E2E_CAPTURE_PATH: capturePath },
@@ -90,6 +95,32 @@ describe("Playwright CLI argument policy", () => {
         ),
       ),
     );
+    await expect(stat(join(checkout, "playwright-report"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
+  it("removes suite-owned reporter residue before returning a child failure", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wechat-e2e-reporter-cleanup-"));
+    const checkout = join(root, "checkout");
+    await mkdir(join(checkout, "node_modules"), { recursive: true });
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+
+    await expect(
+      runAuditedE2ESuite([], checkout, {
+        childCommand: {
+          command: process.execPath,
+          arguments: [
+            "-e",
+            `require("node:fs").mkdirSync("playwright-report", { recursive: true }); process.exit(1);`,
+          ],
+        },
+        lockRoot: join(root, "locks"),
+      }),
+    ).resolves.toMatchObject({ exitCode: 1 });
+    await expect(stat(join(checkout, "playwright-report"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
   });
 
   it("rejects an unsafe wrapper argument before acquiring ownership or deleting runtime", async () => {

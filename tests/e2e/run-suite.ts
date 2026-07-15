@@ -1,4 +1,5 @@
-import { readFile, stat } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { readFile, rm, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -6,6 +7,7 @@ import { validatePlaywrightArguments } from "./cli-policy";
 import { watchDependencyMutations } from "./dependency-audit";
 import {
   createTerminationController,
+  e2eProcessMarkerEnvironmentVariable,
   runManagedChild,
   type ManagedChildCommand,
   type ManagedChildResult,
@@ -14,6 +16,7 @@ import {
 import {
   acquireE2ESuiteOwnership,
   e2eSuiteTokenEnvironmentVariable,
+  type E2ESuiteOwnership,
 } from "./suite-ownership";
 
 type OptionalFileState =
@@ -133,7 +136,10 @@ function defaultPlaywrightCommand(arguments_: string[]): ManagedChildCommand {
   };
 }
 
-function sanitizedEnvironment(ownerToken: string): NodeJS.ProcessEnv {
+function sanitizedEnvironment(
+  ownerToken: string,
+  processMarker: string,
+): NodeJS.ProcessEnv {
   const environment = { ...process.env };
   for (const name of Object.keys(environment)) {
     if (
@@ -141,7 +147,10 @@ function sanitizedEnvironment(ownerToken: string): NodeJS.ProcessEnv {
       name === "PLAYWRIGHT_HTML_OPEN" ||
       name === "PLAYWRIGHT_HTML_REPORT" ||
       name === "PLAYWRIGHT_LAST_RUN_OUTPUT_FILE" ||
+      name === "PLAYWRIGHT_REPORTER" ||
+      name === "PW_TEST_DEBUG_REPORTERS" ||
       name === "PW_TEST_HTML_REPORT_OPEN" ||
+      name === "PW_TEST_REPORTER" ||
       /^PLAYWRIGHT_(?:BLOB|HTML|JSON|JUNIT)_OUTPUT_(?:DIR|FILE|NAME)$/.test(
         name,
       )
@@ -150,7 +159,33 @@ function sanitizedEnvironment(ownerToken: string): NodeJS.ProcessEnv {
     }
   }
   environment[e2eSuiteTokenEnvironmentVariable] = ownerToken;
+  environment[e2eProcessMarkerEnvironmentVariable] = processMarker;
   return environment;
+}
+
+async function assertSuiteOutputPathsAvailable(
+  checkoutRoot: string,
+): Promise<void> {
+  for (const output of ["test-results", "playwright-report"] as const) {
+    if (await pathExists(join(checkoutRoot, output))) {
+      throw new Error(
+        `Isolated E2E suite cannot own existing ${output} output`,
+      );
+    }
+  }
+}
+
+async function removeSuiteOwnedOutputs(
+  checkoutRoot: string,
+  ownership: E2ESuiteOwnership,
+): Promise<void> {
+  await ownership.assertOwned();
+  await Promise.all(
+    ["test-results", "playwright-report"].map((output) =>
+      rm(join(checkoutRoot, output), { recursive: true, force: true }),
+    ),
+  );
+  await ownership.assertOwned();
 }
 
 function combineErrors(errors: unknown[]): Error | undefined {
@@ -178,6 +213,7 @@ export async function runAuditedE2ESuite(
   let before: E2ECheckoutState | undefined;
   let dependencyAudit;
   let result: ManagedChildResult | undefined;
+  let ownsSuiteOutputs = false;
   let primaryError: unknown;
   const cleanupErrors: unknown[] = [];
 
@@ -187,6 +223,8 @@ export async function runAuditedE2ESuite(
     });
     await ownership.resetRuntime();
     before = await captureE2ECheckoutState(checkoutRoot);
+    await assertSuiteOutputPathsAvailable(checkoutRoot);
+    ownsSuiteOutputs = true;
     dependencyAudit = await watchDependencyMutations(
       join(checkoutRoot, "node_modules"),
     );
@@ -195,7 +233,10 @@ export async function runAuditedE2ESuite(
       controller,
       {
         cwd: checkoutRoot,
-        environment: sanitizedEnvironment(ownership.ownerToken),
+        environment: sanitizedEnvironment(
+          ownership.ownerToken,
+          randomBytes(24).toString("hex"),
+        ),
         shutdownGraceMs: options.shutdownGraceMs,
         forceKillGraceMs: options.forceKillGraceMs,
       },
@@ -213,6 +254,13 @@ export async function runAuditedE2ESuite(
     if (ownership) {
       try {
         await ownership.resetRuntime();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
+    if (ownership && ownsSuiteOutputs) {
+      try {
+        await removeSuiteOwnedOutputs(checkoutRoot, ownership);
       } catch (error) {
         cleanupErrors.push(error);
       }

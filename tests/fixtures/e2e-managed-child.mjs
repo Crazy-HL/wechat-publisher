@@ -29,6 +29,10 @@ const server = spawn(
 );
 server.unref();
 
+if (process.env.E2E_FIXTURE_EXIT_AFTER_SPAWN === "1") {
+  process.exit(0);
+}
+
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   process.on(signal, () => {
     if (process.env.E2E_FIXTURE_IGNORE_SIGNALS !== "1") process.exit(0);

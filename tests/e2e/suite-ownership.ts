@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
-import { chmod, lstat, readdir, rm } from "node:fs/promises";
+import { chmod, lstat, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   acquireApplicationLock,
   applicationLockIsOwnedBy,
+  isApplicationProcessAlive,
+  releaseApplicationLockAndRemoveOwnedQuarantine,
   type ApplicationLock,
+  type ApplicationLockOwner,
 } from "../../src/modules/auth/application-lock";
 import { e2eRuntimeRoot } from "./runtime";
 
@@ -69,6 +72,58 @@ function defaultLockRoot(): string {
   return join(tmpdir(), "wechat-publisher-e2e-suite-locks");
 }
 
+function isApplicationLockOwner(value: unknown): value is ApplicationLockOwner {
+  if (typeof value !== "object" || value === null) return false;
+  const owner = value as Partial<ApplicationLockOwner>;
+  return (
+    owner.version === 1 &&
+    typeof owner.token === "string" &&
+    /^[A-Za-z0-9_-]{8,128}$/.test(owner.token) &&
+    typeof owner.pid === "number" &&
+    Number.isSafeInteger(owner.pid) &&
+    owner.pid > 0
+  );
+}
+
+async function garbageCollectStaleE2ETombstones(
+  lockPath: string,
+  ownerToken: string,
+): Promise<void> {
+  if (!(await applicationLockIsOwnedBy(lockPath, ownerToken))) {
+    throw new Error("Isolated E2E suite ownership was lost");
+  }
+  const prefix = `.${basename(lockPath)}.quarantine.owner-`;
+  let entries: string[];
+  try {
+    entries = await readdir(dirname(lockPath));
+  } catch (error) {
+    if (hasErrorCode(error, "ENOENT")) return;
+    throw error;
+  }
+  for (const entry of entries) {
+    if (!entry.startsWith(prefix)) continue;
+    const tombstonePath = join(dirname(lockPath), entry);
+    let owner: unknown;
+    try {
+      owner = JSON.parse(
+        await readFile(join(tombstonePath, "owner.json"), "utf8"),
+      );
+    } catch {
+      continue;
+    }
+    if (
+      isApplicationLockOwner(owner) &&
+      entry === `${prefix}${owner.token}` &&
+      !isApplicationProcessAlive(owner.pid)
+    ) {
+      await rm(tombstonePath, { recursive: true, force: true });
+    }
+  }
+  if (!(await applicationLockIsOwnedBy(lockPath, ownerToken))) {
+    throw new Error("Isolated E2E suite ownership was lost");
+  }
+}
+
 export function e2eSuiteLockPath(
   checkoutRoot = process.cwd(),
   lockRoot = defaultLockRoot(),
@@ -87,6 +142,7 @@ function createOwnership(
 ): E2ESuiteOwnership {
   const runtimeRoot = e2eRuntimeRoot(checkoutRoot);
   let released = false;
+  let releasePromise: Promise<void> | undefined;
 
   async function assertOwned() {
     if (
@@ -107,10 +163,22 @@ function createOwnership(
       await removeRuntimeTree(runtimeRoot);
       await assertOwned();
     },
-    async release() {
-      if (released) return;
-      await lock.release();
-      released = true;
+    release() {
+      releasePromise ??= (async () => {
+        if (released) return;
+        if (
+          !(await releaseApplicationLockAndRemoveOwnedQuarantine(
+            lockPath,
+            lock.ownerToken,
+          ))
+        ) {
+          throw new Error(
+            "Isolated E2E suite ownership was lost before release",
+          );
+        }
+        released = true;
+      })();
+      return releasePromise;
     },
   };
 }
@@ -125,9 +193,21 @@ export async function acquireE2ESuiteOwnership(
       lockPath,
       options.processId ?? process.pid,
     );
-    return createOwnership(checkoutRoot, lockPath, lock);
+    try {
+      await garbageCollectStaleE2ETombstones(lockPath, lock.ownerToken);
+      return createOwnership(checkoutRoot, lockPath, lock);
+    } catch (error) {
+      await releaseApplicationLockAndRemoveOwnedQuarantine(
+        lockPath,
+        lock.ownerToken,
+      );
+      throw error;
+    }
   } catch (error) {
-    if (error instanceof Error && error.message === "Application is already running") {
+    if (
+      error instanceof Error &&
+      error.message === "Application is already running"
+    ) {
       throw new Error("An isolated E2E suite is already running");
     }
     throw error;
