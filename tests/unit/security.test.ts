@@ -1,7 +1,8 @@
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
+import { decodeJwt, SignJWT } from "jose";
 import { afterEach, describe, expect, it } from "vitest";
 import { hashPassword, verifyPassword } from "@/modules/auth/password";
 import {
@@ -16,6 +17,23 @@ import {
   wrapDataKey,
 } from "@/modules/security/crypto";
 import { loadOrCreateMachineKey } from "@/modules/security/machine-key";
+
+const base64UrlAlphabet =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+function makeNonCanonicalBase64Url(value: string): string {
+  const lastCharacter = value.at(-1);
+  if (!lastCharacter || value.length % 4 !== 3) {
+    throw new Error("Test value must have two unused base64url pad bits");
+  }
+
+  const index = base64UrlAlphabet.indexOf(lastCharacter);
+  if (index < 0 || (index & 0b11) !== 0) {
+    throw new Error("Test value must be canonical base64url");
+  }
+
+  return `${value.slice(0, -1)}${base64UrlAlphabet[index | 0b01]}`;
+}
 
 describe("local security", () => {
   const temporaryDirectories: string[] = [];
@@ -43,12 +61,69 @@ describe("local security", () => {
     const token = await createSessionToken("admin-1", secret);
 
     expect(token).not.toContain("admin-1");
+    const payload = decodeJwt(token);
+    expect((payload.exp ?? 0) - (payload.iat ?? 0)).toBe(12 * 60 * 60);
     await expect(verifySessionToken(token, secret)).resolves.toEqual({
       adminId: "admin-1",
     });
     await expect(
       verifySessionToken(token, randomBytes(32)),
     ).rejects.toThrow();
+  });
+
+  it("rejects a session without an expiration claim", async () => {
+    const secret = randomBytes(32);
+    const token = await new SignJWT({ adminId: "admin-1" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuedAt()
+      .sign(secret);
+
+    await expect(verifySessionToken(token, secret)).rejects.toThrow();
+  });
+
+  it("rejects a session without an issued-at claim", async () => {
+    const secret = randomBytes(32);
+    const token = await new SignJWT({ adminId: "admin-1" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setExpirationTime("12h")
+      .sign(secret);
+
+    await expect(verifySessionToken(token, secret)).rejects.toThrow();
+  });
+
+  it("rejects an expired session", async () => {
+    const secret = randomBytes(32);
+    const now = Math.floor(Date.now() / 1000);
+    const token = await new SignJWT({ adminId: "admin-1" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuedAt(now - 60)
+      .setExpirationTime(now - 1)
+      .sign(secret);
+
+    await expect(verifySessionToken(token, secret)).rejects.toThrow();
+  });
+
+  it("rejects a session signed with a non-HS256 algorithm", async () => {
+    const secret = randomBytes(64);
+    const token = await new SignJWT({ adminId: "admin-1" })
+      .setProtectedHeader({ alg: "HS512" })
+      .setIssuedAt()
+      .setExpirationTime("12h")
+      .sign(secret);
+
+    await expect(verifySessionToken(token, secret)).rejects.toThrow();
+  });
+
+  it("rejects a session whose declared lifetime exceeds twelve hours", async () => {
+    const secret = randomBytes(32);
+    const now = Math.floor(Date.now() / 1000);
+    const token = await new SignJWT({ adminId: "admin-1" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuedAt(now)
+      .setExpirationTime(now + 12 * 60 * 60 + 1)
+      .sign(secret);
+
+    await expect(verifySessionToken(token, secret)).rejects.toThrow();
   });
 
   it("encrypts secrets and rejects a different password-derived key", async () => {
@@ -79,10 +154,57 @@ describe("local security", () => {
     ).rejects.toThrow();
   });
 
-  it("rejects malformed encrypted envelopes", async () => {
-    await expect(decryptSecret("not-an-envelope", randomBytes(32))).rejects.toThrow(
-      "Invalid encrypted value",
+  it("rejects malformed encrypted envelope structure and components", async () => {
+    const key = randomBytes(32);
+    const envelope = await encryptSecret("fixture", key);
+    const [version, initializationVector, ciphertext] = envelope.split(".");
+    const malformedEnvelopes = [
+      `${envelope}.extra`,
+      `v2.${initializationVector}.${ciphertext}`,
+      `${version}.${initializationVector}!.${ciphertext}`,
+      `${version}.AA.${ciphertext}`,
+      `${version}.${initializationVector}.${Buffer.alloc(15).toString("base64url")}`,
+    ];
+
+    for (const malformedEnvelope of malformedEnvelopes) {
+      await expect(decryptSecret(malformedEnvelope, key)).rejects.toThrow(
+        "Invalid encrypted value",
+      );
+    }
+  });
+
+  it("rejects a noncanonical base64url initialization vector", async () => {
+    const key = randomBytes(32);
+    const envelope = await encryptSecret("fixture", key);
+    const [version, initializationVector, ciphertext] = envelope.split(".");
+    const noncanonicalInitializationVector = `${initializationVector}A`;
+
+    expect(
+      Buffer.from(noncanonicalInitializationVector, "base64url"),
+    ).toEqual(Buffer.from(initializationVector, "base64url"));
+    await expect(
+      decryptSecret(
+        `${version}.${noncanonicalInitializationVector}.${ciphertext}`,
+        key,
+      ),
+    ).rejects.toThrow("Invalid encrypted value");
+  });
+
+  it("rejects noncanonical base64url ciphertext", async () => {
+    const key = randomBytes(32);
+    const envelope = await encryptSecret("canonicalization", key);
+    const [version, initializationVector, ciphertext] = envelope.split(".");
+    const noncanonicalCiphertext = makeNonCanonicalBase64Url(ciphertext);
+
+    expect(Buffer.from(noncanonicalCiphertext, "base64url")).toEqual(
+      Buffer.from(ciphertext, "base64url"),
     );
+    await expect(
+      decryptSecret(
+        `${version}.${initializationVector}.${noncanonicalCiphertext}`,
+        key,
+      ),
+    ).rejects.toThrow("Invalid encrypted value");
   });
 
   it("creates one machine key with owner-only permissions", async () => {
@@ -99,6 +221,7 @@ describe("local security", () => {
     expect(second).toEqual(first);
     expect(new Uint8Array(await readFile(path))).toEqual(first);
     expect((await stat(path)).mode & 0o777).toBe(0o600);
+    expect(await readdir(join(directory, "nested"))).toEqual(["machine.key"]);
   });
 
   it("returns the same machine key to concurrent first-time callers", async () => {
@@ -116,5 +239,38 @@ describe("local security", () => {
       expect(key).toEqual(keys[0]);
     }
     expect((await stat(path)).mode & 0o777).toBe(0o600);
+    expect(await readdir(directory)).toEqual(["machine.key"]);
   });
+
+  it.each([
+    ["empty", new Uint8Array()],
+    ["partial", randomBytes(8)],
+  ])(
+    "waits for an in-progress %s machine-key write",
+    async (_state, initialValue) => {
+      const directory = await mkdtemp(
+        join(tmpdir(), "wechat-publisher-security-in-progress-"),
+      );
+      temporaryDirectories.push(directory);
+      const path = join(directory, "machine.key");
+      const expected = randomBytes(32);
+      await writeFile(path, initialValue, { mode: 0o644 });
+
+      const writer = new Promise<void>((resolve, reject) => {
+        setTimeout(() => {
+          writeFile(path, expected).then(() => resolve(), reject);
+        }, 25);
+      });
+
+      let actual: Uint8Array;
+      try {
+        actual = await loadOrCreateMachineKey(path);
+      } finally {
+        await writer;
+      }
+
+      expect(actual).toEqual(new Uint8Array(expected));
+      expect((await stat(path)).mode & 0o777).toBe(0o600);
+    },
+  );
 });

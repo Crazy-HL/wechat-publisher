@@ -1,6 +1,13 @@
 import { randomBytes } from "node:crypto";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import {
+  chmod,
+  link,
+  mkdir,
+  open,
+  readFile,
+  rm,
+} from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 
 const machineKeyLength = 32;
 const ownerReadWriteMode = 0o600;
@@ -22,7 +29,7 @@ function delay(milliseconds: number): Promise<void> {
 
 async function readMachineKey(
   path: string,
-  retriesRemaining = 0,
+  retriesRemaining = readRetryLimit,
 ): Promise<Uint8Array> {
   const value = await readFile(path);
   if (value.length !== machineKeyLength) {
@@ -37,6 +44,20 @@ async function readMachineKey(
   return new Uint8Array(value);
 }
 
+async function writePrivateTemporaryKey(
+  path: string,
+  key: Uint8Array,
+): Promise<void> {
+  const file = await open(path, "wx", ownerReadWriteMode);
+  try {
+    await file.writeFile(key);
+    await file.sync();
+  } finally {
+    await file.close();
+  }
+  await chmod(path, ownerReadWriteMode);
+}
+
 export async function loadOrCreateMachineKey(
   path: string,
 ): Promise<Uint8Array> {
@@ -48,20 +69,28 @@ export async function loadOrCreateMachineKey(
     }
   }
 
-  await mkdir(dirname(path), { recursive: true });
+  const directory = dirname(path);
+  await mkdir(directory, { recursive: true });
   const key = randomBytes(machineKeyLength);
+  const temporaryPath = join(
+    directory,
+    `.${basename(path)}.${randomBytes(16).toString("hex")}.tmp`,
+  );
 
   try {
-    await writeFile(path, key, {
-      flag: "wx",
-      mode: ownerReadWriteMode,
-    });
-    await chmod(path, ownerReadWriteMode);
-    return new Uint8Array(key);
-  } catch (error) {
-    if (!hasErrorCode(error, "EEXIST")) {
-      throw error;
+    await writePrivateTemporaryKey(temporaryPath, key);
+
+    try {
+      await link(temporaryPath, path);
+      await chmod(path, ownerReadWriteMode);
+      return new Uint8Array(key);
+    } catch (error) {
+      if (!hasErrorCode(error, "EEXIST")) {
+        throw error;
+      }
+      return await readMachineKey(path);
     }
-    return readMachineKey(path, readRetryLimit);
+  } finally {
+    await rm(temporaryPath, { force: true });
   }
 }

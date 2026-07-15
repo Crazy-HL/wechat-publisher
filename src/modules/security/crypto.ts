@@ -11,6 +11,19 @@ const envelopeVersion = "v1";
 const initializationVectorLength = 12;
 const base64UrlPattern = /^[A-Za-z0-9_-]+$/;
 
+function decodeCanonicalBase64Url(value: string): Buffer {
+  if (!base64UrlPattern.test(value)) {
+    throw new Error("Invalid encrypted value");
+  }
+
+  const decoded = Buffer.from(value, "base64url");
+  if (decoded.toString("base64url") !== value) {
+    throw new Error("Invalid encrypted value");
+  }
+
+  return decoded;
+}
+
 export async function deriveEncryptionKey(
   password: string,
   salt: Uint8Array,
@@ -58,18 +71,15 @@ async function decryptBytes(
   if (
     version !== envelopeVersion ||
     !initializationVectorValue ||
-    !ciphertextValue ||
-    !base64UrlPattern.test(initializationVectorValue) ||
-    !base64UrlPattern.test(ciphertextValue)
+    !ciphertextValue
   ) {
     throw new Error("Invalid encrypted value");
   }
 
-  const initializationVector = Buffer.from(
+  const initializationVector = decodeCanonicalBase64Url(
     initializationVectorValue,
-    "base64url",
   );
-  const ciphertext = Buffer.from(ciphertextValue, "base64url");
+  const ciphertext = decodeCanonicalBase64Url(ciphertextValue);
   if (
     initializationVector.length !== initializationVectorLength ||
     ciphertext.length < 16
