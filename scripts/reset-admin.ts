@@ -106,9 +106,16 @@ function runStty(input: TerminalInput, arguments_: string[]): string {
   }).trim();
 }
 
+type HiddenReadLifecycle = {
+  onInterrupt(): void;
+  onSuspend(): void;
+  onContinue(): void;
+};
+
 function readLineWithoutReadlineEcho(
   input: TerminalInput,
   onReady: () => void,
+  lifecycle: HiddenReadLifecycle,
 ): Promise<string> {
   return new Promise((resolveAnswer, rejectAnswer) => {
     const readline = createInterface({
@@ -117,15 +124,23 @@ function readLineWithoutReadlineEcho(
       terminal: false,
     });
     let settled = false;
-    const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+    let suspending = false;
+    const interruptSignals = [
+      "SIGINT",
+      "SIGTERM",
+      "SIGHUP",
+      "SIGQUIT",
+    ] as const;
 
     const cleanup = () => {
       readline.off("line", onLine);
       readline.off("close", onClose);
       input.off("error", onError);
-      for (const signal of signals) {
-        process.off(signal, onSignal);
+      for (const signal of interruptSignals) {
+        process.off(signal, onInterruptSignal);
       }
+      process.off("SIGTSTP", onSuspendSignal);
+      process.off("SIGCONT", onContinueSignal);
       readline.close();
     };
     const settle = (action: () => void) => {
@@ -140,15 +155,47 @@ function readLineWithoutReadlineEcho(
     const onClose = () =>
       settle(() => rejectAnswer(new Error("Password input closed")));
     const onError = (error: Error) => settle(() => rejectAnswer(error));
-    const onSignal = () =>
-      settle(() => rejectAnswer(new Error("Password input interrupted")));
+    const onInterruptSignal = () => {
+      try {
+        lifecycle.onInterrupt();
+        settle(() => rejectAnswer(new Error("Password input interrupted")));
+      } catch (error) {
+        settle(() => rejectAnswer(error));
+      }
+    };
+    const onSuspendSignal = () => {
+      if (settled || suspending) {
+        return;
+      }
+      suspending = true;
+      try {
+        lifecycle.onSuspend();
+        process.kill(process.pid, "SIGSTOP");
+      } catch (error) {
+        settle(() => rejectAnswer(error));
+      } finally {
+        suspending = false;
+      }
+    };
+    const onContinueSignal = () => {
+      if (settled) {
+        return;
+      }
+      try {
+        lifecycle.onContinue();
+      } catch (error) {
+        settle(() => rejectAnswer(error));
+      }
+    };
 
     readline.once("line", onLine);
     readline.once("close", onClose);
     input.once("error", onError);
-    for (const signal of signals) {
-      process.once(signal, onSignal);
+    for (const signal of interruptSignals) {
+      process.on(signal, onInterruptSignal);
     }
+    process.on("SIGTSTP", onSuspendSignal);
+    process.on("SIGCONT", onContinueSignal);
 
     try {
       onReady();
@@ -169,17 +216,37 @@ export async function readHiddenLine(
 
   const originalState = runStty(input, ["-g"]);
   let echoDisabled = false;
-  try {
+  const disableEcho = () => {
+    if (echoDisabled) {
+      return;
+    }
     runStty(input, ["-echo"]);
     echoDisabled = true;
-    return await readLineWithoutReadlineEcho(input, () => {
-      output.write(message);
-    });
+  };
+  const restoreOriginalState = () => {
+    if (!echoDisabled) {
+      return;
+    }
+    runStty(input, [originalState]);
+    echoDisabled = false;
+  };
+
+  try {
+    disableEcho();
+    return await readLineWithoutReadlineEcho(
+      input,
+      () => {
+        output.write(message);
+      },
+      {
+        onInterrupt: restoreOriginalState,
+        onSuspend: restoreOriginalState,
+        onContinue: disableEcho,
+      },
+    );
   } finally {
     try {
-      if (echoDisabled) {
-        runStty(input, [originalState]);
-      }
+      restoreOriginalState();
     } finally {
       output.write("\n");
     }
