@@ -1,6 +1,7 @@
-import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { spawn, type ChildProcess } from "node:child_process";
+import { createRequire } from "node:module";
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   acquireApplicationLock,
   applicationLockPath,
@@ -8,8 +9,23 @@ import {
 
 type ApplicationMode = "dev" | "start";
 
+type RunApplicationDependencies = {
+  lockPath: string;
+  spawnApplication(mode: ApplicationMode): ChildProcess;
+};
+
+const require = createRequire(import.meta.url);
+
 export function nextApplicationArguments(mode: ApplicationMode): string[] {
-  return ["exec", "--", "next", mode, "-H", "127.0.0.1"];
+  return [mode, "-H", "127.0.0.1"];
+}
+
+function spawnNextApplication(mode: ApplicationMode): ChildProcess {
+  return spawn(
+    process.execPath,
+    [require.resolve("next/dist/bin/next"), ...nextApplicationArguments(mode)],
+    { stdio: "inherit", shell: false },
+  );
 }
 
 function parseMode(value: string | undefined): ApplicationMode {
@@ -19,26 +35,55 @@ function parseMode(value: string | undefined): ApplicationMode {
   throw new Error("Usage: tsx scripts/run-app.ts <dev|start>");
 }
 
-export async function runApplication(mode: ApplicationMode): Promise<number> {
-  const lock = await acquireApplicationLock(applicationLockPath());
+export async function runApplicationWithDependencies(
+  mode: ApplicationMode,
+  dependencies: RunApplicationDependencies,
+): Promise<number> {
+  const lock = await acquireApplicationLock(dependencies.lockPath);
+  let child: ChildProcess | undefined;
+  const signalHandlers: Array<{
+    signal: NodeJS.Signals;
+    handler: () => void;
+  }> = [];
+
   try {
-    const child = spawn(
-      "npm",
-      nextApplicationArguments(mode),
-      { stdio: "inherit", shell: false },
-    );
+    child = dependencies.spawnApplication(mode);
+    const childResult = new Promise<number>((resolveExit, reject) => {
+      child?.once("error", reject);
+      child?.once("exit", (code) => resolveExit(code ?? 1));
+    });
+
+    if (!child.pid) {
+      await childResult;
+      throw new Error("Application child did not start");
+    }
+    await lock.transferToProcess(child.pid);
 
     for (const signal of ["SIGINT", "SIGTERM"] as const) {
-      process.once(signal, () => child.kill(signal));
+      const handler = () => child?.kill(signal);
+      signalHandlers.push({ signal, handler });
+      process.once(signal, handler);
     }
 
-    return await new Promise<number>((resolveExit, reject) => {
-      child.once("error", reject);
-      child.once("exit", (code) => resolveExit(code ?? 1));
-    });
+    return await childResult;
+  } catch (error) {
+    if (child?.pid && child.exitCode === null) {
+      child.kill("SIGTERM");
+    }
+    throw error;
   } finally {
+    for (const { signal, handler } of signalHandlers) {
+      process.off(signal, handler);
+    }
     await lock.release();
   }
+}
+
+export function runApplication(mode: ApplicationMode): Promise<number> {
+  return runApplicationWithDependencies(mode, {
+    lockPath: applicationLockPath(),
+    spawnApplication: spawnNextApplication,
+  });
 }
 
 async function main() {

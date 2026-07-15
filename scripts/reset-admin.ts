@@ -6,8 +6,9 @@ import { createDatabase } from "../src/modules/db/client";
 import { migrateDatabase } from "../src/modules/db/migrate";
 import { resetAdministratorPassword } from "../src/modules/auth/reset";
 import {
+  acquireApplicationLock,
   applicationLockPath,
-  probeApplicationLock,
+  type ApplicationLock,
 } from "../src/modules/auth/application-lock";
 
 export type ResetAdminPrompt = {
@@ -25,53 +26,70 @@ type ResetPaths = {
 
 type RunResetAdminCliOptions = ResetPaths & {
   prompt: ResetAdminPrompt;
-  isAppLockActive(): Promise<boolean>;
+  acquireLock(): Promise<Pick<ApplicationLock, "release">>;
   reset(options: ResetPaths & { nextPassword: string }): Promise<void>;
 };
 
 export async function runResetAdminCli(
   options: RunResetAdminCliOptions,
 ): Promise<void> {
-  if (await options.isAppLockActive()) {
-    throw new Error(
-      "Refusing to reset while the application is running. Stop it first.",
+  let lock: Pick<ApplicationLock, "release">;
+  try {
+    lock = await options.acquireLock();
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      error.message === "Application is already running"
+    ) {
+      throw new Error(
+        "Refusing to reset while the application is running. Stop it first.",
+      );
+    }
+    throw error;
+  }
+
+  try {
+    options.prompt.write(`Database: ${options.databasePath}`);
+    options.prompt.write(
+      "Warning: this irreversibly replaces local administrator access and signs out every browser session.",
     );
-  }
 
-  options.prompt.write(`Database: ${options.databasePath}`);
-  options.prompt.write(
-    "Warning: this irreversibly replaces local administrator access and signs out every browser session.",
-  );
+    if (
+      !(await options.prompt.confirm(
+        "Continue with local administrator reset?",
+      ))
+    ) {
+      throw new Error("Administrator reset cancelled");
+    }
 
-  if (!(await options.prompt.confirm("Continue with local administrator reset?"))) {
-    throw new Error("Administrator reset cancelled");
-  }
+    const phrase = await options.prompt.readLine(
+      "Type RESET LOCAL ADMIN to continue: ",
+    );
+    if (phrase !== "RESET LOCAL ADMIN") {
+      throw new Error("Confirmation phrase did not match");
+    }
 
-  const phrase = await options.prompt.readLine(
-    "Type RESET LOCAL ADMIN to continue: ",
-  );
-  if (phrase !== "RESET LOCAL ADMIN") {
-    throw new Error("Confirmation phrase did not match");
-  }
+    const nextPassword = await options.prompt.readSecret("New password: ");
+    const confirmation = await options.prompt.readSecret(
+      "Repeat new password: ",
+    );
+    if (nextPassword !== confirmation) {
+      throw new Error("Password entries did not match");
+    }
+    if (nextPassword.length < 12) {
+      throw new Error("Password must contain at least 12 characters");
+    }
 
-  const nextPassword = await options.prompt.readSecret("New password: ");
-  const confirmation = await options.prompt.readSecret(
-    "Repeat new password: ",
-  );
-  if (nextPassword !== confirmation) {
-    throw new Error("Password entries did not match");
+    await options.reset({
+      databasePath: options.databasePath,
+      machineKeyPath: options.machineKeyPath,
+      sessionKeyPath: options.sessionKeyPath,
+      nextPassword,
+    });
+    options.prompt.write("Local administrator password reset complete.");
+  } finally {
+    await lock.release();
   }
-  if (nextPassword.length < 12) {
-    throw new Error("Password must contain at least 12 characters");
-  }
-
-  await options.reset({
-    databasePath: options.databasePath,
-    machineKeyPath: options.machineKeyPath,
-    sessionKeyPath: options.sessionKeyPath,
-    nextPassword,
-  });
-  options.prompt.write("Local administrator password reset complete.");
 }
 
 function createTerminalPrompt(): ResetAdminPrompt {
@@ -134,7 +152,7 @@ async function main() {
     machineKeyPath: join(dataDirectory, "machine.key"),
     sessionKeyPath: join(dataDirectory, "session.key"),
     prompt: createTerminalPrompt(),
-    isAppLockActive: () => probeApplicationLock(applicationLockPath()),
+    acquireLock: () => acquireApplicationLock(applicationLockPath()),
     reset: resetFromPaths,
   });
 }
