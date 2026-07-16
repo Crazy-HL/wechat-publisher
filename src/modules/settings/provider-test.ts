@@ -77,8 +77,59 @@ const providerErrorCopy: Record<
   },
 };
 
+const maxModelCodePoints = 512;
+const maxModelCodeUnits = 512;
+const defaultModelFallback = "provider-model";
+
+function normalizedLatencyMs(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
+}
+
 function elapsedSince(startedAt: number): number {
-  return Math.max(0, Date.now() - startedAt);
+  return normalizedLatencyMs(Date.now() - startedAt);
+}
+
+function normalizedModel(value: unknown, fallback = defaultModelFallback): string {
+  const normalized = typeof value === "string" ? value.trim() : "";
+  const normalizedFallback = fallback.trim() || defaultModelFallback;
+  const source = normalized || normalizedFallback;
+  let result = "";
+  let codePoints = 0;
+
+  for (const character of source) {
+    if (
+      codePoints >= maxModelCodePoints ||
+      result.length + character.length > maxModelCodeUnits
+    ) {
+      break;
+    }
+    result += character;
+    codePoints += 1;
+  }
+
+  return result || defaultModelFallback;
+}
+
+function reflectsCredential(value: string, apiKey: string): boolean {
+  return (
+    apiKey.length > 0 &&
+    (value.includes(apiKey) || value.includes(`Bearer ${apiKey}`))
+  );
+}
+
+function nonReflectingModelFallback(apiKey: string): string {
+  return (
+    [defaultModelFallback, "model", "_", "x"].find(
+      (candidate) => !reflectsCredential(candidate, apiKey),
+    ) ?? "_"
+  );
+}
+
+function configuredModelForResult(model: string, apiKey: string): string {
+  const normalized = normalizedModel(model);
+  return reflectsCredential(normalized, apiKey)
+    ? nonReflectingModelFallback(apiKey)
+    : normalized;
 }
 
 export function createProviderTestFailure(input: {
@@ -88,14 +139,20 @@ export function createProviderTestFailure(input: {
   latencyMs?: number;
 }): ProviderTestFailure {
   const copy = providerErrorCopy[input.code];
+  const model =
+    input.model === undefined ? undefined : normalizedModel(input.model);
+  const latencyMs =
+    input.latencyMs === undefined
+      ? undefined
+      : normalizedLatencyMs(input.latencyMs);
   return {
     ok: false,
     kind: input.kind,
-    ...(input.model?.trim() ? { model: input.model.trim() } : {}),
+    ...(model === undefined ? {} : { model }),
     code: input.code,
     message: copy.message,
     suggestion: copy.suggestion,
-    ...(input.latencyMs === undefined ? {} : { latencyMs: input.latencyMs }),
+    ...(latencyMs === undefined ? {} : { latencyMs }),
   };
 }
 
@@ -351,7 +408,11 @@ function normalizedTextPreview(value: string): {
   };
 }
 
-function textPayload(value: unknown, fallbackModel: string) {
+function textPayload(
+  value: unknown,
+  fallbackModel: string,
+  apiKey: string,
+) {
   if (!isJsonObject(value) || !Array.isArray(value.choices)) {
     return null;
   }
@@ -362,8 +423,13 @@ function textPayload(value: unknown, fallbackModel: string) {
   }
 
   const { content, refusal } = choice.message;
+  const upstreamModel =
+    typeof value.model === "string" ? value.model : undefined;
   if (
     typeof content !== "string" ||
+    reflectsCredential(content, apiKey) ||
+    (upstreamModel !== undefined &&
+      reflectsCredential(upstreamModel, apiKey)) ||
     (refusal !== undefined && refusal !== null && refusal !== "")
   ) {
     return null;
@@ -378,11 +444,13 @@ function textPayload(value: unknown, fallbackModel: string) {
     if (!preview) {
       return null;
     }
-    const model =
-      typeof value.model === "string" && value.model.trim()
-        ? value.model.trim()
-        : fallbackModel;
-    return { model, preview };
+    if (reflectsCredential(structured.message, apiKey)) {
+      return null;
+    }
+    return {
+      model: normalizedModel(upstreamModel, fallbackModel),
+      preview,
+    };
   } catch {
     return null;
   }
@@ -393,6 +461,7 @@ export async function testTextProvider(
   fetchImpl: FetchImplementation = fetch,
 ): Promise<ProviderTestResult> {
   const settings = textProviderSettingsSchema.parse(input);
+  const resultModel = configuredModelForResult(settings.model, settings.apiKey);
   const startedAt = Date.now();
   const response = await fetchProvider(
     endpoint(settings.baseUrl, "/chat/completions"),
@@ -432,7 +501,7 @@ export async function testTextProvider(
   if (!(response instanceof Response)) {
     return createProviderTestFailure({
       kind: "text",
-      model: settings.model,
+      model: resultModel,
       code: response.code,
       latencyMs: elapsedSince(startedAt),
     });
@@ -442,11 +511,13 @@ export async function testTextProvider(
     response,
     providerResponseBodyLimits.text,
   );
-  const parsed = bounded.ok ? textPayload(bounded.value, settings.model) : null;
+  const parsed = bounded.ok
+    ? textPayload(bounded.value, resultModel, settings.apiKey)
+    : null;
   if (!parsed) {
     return createProviderTestFailure({
       kind: "text",
-      model: settings.model,
+      model: resultModel,
       code: "INVALID_RESPONSE",
       latencyMs: elapsedSince(startedAt),
     });
@@ -515,6 +586,7 @@ export async function testImageProvider(
   fetchImpl: FetchImplementation = fetch,
 ): Promise<ProviderTestResult> {
   const settings = imageProviderSettingsSchema.parse(input);
+  const resultModel = configuredModelForResult(settings.model, settings.apiKey);
   const startedAt = Date.now();
   const response = await fetchProvider(
     endpoint(settings.baseUrl, "/images/generations"),
@@ -534,7 +606,7 @@ export async function testImageProvider(
   if (!(response instanceof Response)) {
     return createProviderTestFailure({
       kind: "image",
-      model: settings.model,
+      model: resultModel,
       code: response.code,
       latencyMs: elapsedSince(startedAt),
     });
@@ -547,7 +619,7 @@ export async function testImageProvider(
   if (!bounded.ok || !isJsonObject(bounded.value)) {
     return createProviderTestFailure({
       kind: "image",
-      model: settings.model,
+      model: resultModel,
       code: "INVALID_RESPONSE",
       latencyMs: elapsedSince(startedAt),
     });
@@ -556,10 +628,27 @@ export async function testImageProvider(
   const data = Array.isArray(bounded.value.data) ? bounded.value.data : [];
   const image = isJsonObject(data[0]) ? data[0] : null;
   const dimensions = imageDimensions(settings.size);
-  const model =
-    typeof bounded.value.model === "string" && bounded.value.model.trim()
-      ? bounded.value.model.trim()
-      : settings.model;
+  const upstreamModel =
+    typeof bounded.value.model === "string" ? bounded.value.model : undefined;
+  const returnedImageStrings = [
+    upstreamModel,
+    typeof image?.url === "string" ? image.url : undefined,
+    typeof image?.b64_json === "string" ? image.b64_json : undefined,
+  ];
+  if (
+    returnedImageStrings.some(
+      (value) =>
+        value !== undefined && reflectsCredential(value, settings.apiKey),
+    )
+  ) {
+    return createProviderTestFailure({
+      kind: "image",
+      model: resultModel,
+      code: "INVALID_RESPONSE",
+      latencyMs: elapsedSince(startedAt),
+    });
+  }
+  const model = normalizedModel(upstreamModel, resultModel);
 
   let preview:
     | Extract<ProviderTestSuccess, { kind: "image" }>["preview"]
@@ -585,7 +674,7 @@ export async function testImageProvider(
   if (!preview) {
     return createProviderTestFailure({
       kind: "image",
-      model: settings.model,
+      model: resultModel,
       code: "INVALID_RESPONSE",
       latencyMs: elapsedSince(startedAt),
     });

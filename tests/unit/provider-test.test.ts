@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  createProviderTestFailure,
   providerResponseBodyLimits,
   testImageProvider,
   testTextProvider,
 } from "@/modules/settings/provider-test";
+import { parseProviderTestResult } from "@/modules/settings/provider-test-contract";
 
 const pngBase64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nK0AAAAASUVORK5CYII=";
@@ -141,6 +143,151 @@ describe("provider connection probes", () => {
       latencyMs: 10,
       preview: { text: `${"文".repeat(199)}…`, truncated: true },
     });
+  });
+
+  it("truncates astral text previews by Unicode code point", async () => {
+    const message = "😀".repeat(205);
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(structuredTextResponse(JSON.stringify({ message })));
+
+    const result = await testTextProvider(
+      {
+        baseUrl: "https://example.test/v1",
+        apiKey: "astral-secret",
+        model: "text-model",
+        timeoutMs: 5000,
+      },
+      fetchImpl,
+    );
+
+    expect(result).toMatchObject({
+      ok: true,
+      preview: { text: `${"😀".repeat(199)}…`, truncated: true },
+    });
+    if (result.ok && result.kind === "text") {
+      expect(Array.from(result.preview.text)).toHaveLength(200);
+    }
+  });
+
+  it("bounds text success models with the configured fallback and satisfies the runtime contract", async () => {
+    const configuredModel = `  ${"模".repeat(600)}  `;
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(structuredTextResponse(undefined, "   "));
+
+    const result = await testTextProvider(
+      {
+        baseUrl: "https://example.test/v1",
+        apiKey: "contract-secret",
+        model: configuredModel,
+        timeoutMs: 5000,
+      },
+      fetchImpl,
+    );
+
+    expect(result).toMatchObject({
+      ok: true,
+      kind: "text",
+      model: "模".repeat(512),
+    });
+    expect(parseProviderTestResult(result)).toEqual(result);
+  });
+
+  it("bounds astral upstream models while preserving the runtime contract", async () => {
+    const result = await testTextProvider(
+      {
+        baseUrl: "https://example.test/v1",
+        apiKey: "astral-model-secret",
+        model: "configured-model",
+        timeoutMs: 5000,
+      },
+      vi.fn().mockResolvedValue(structuredTextResponse(undefined, `  ${"🤖".repeat(600)}  `)),
+    );
+
+    expect(result).toMatchObject({ ok: true, kind: "text" });
+    if (result.ok) {
+      expect(Array.from(result.model).length).toBeLessThanOrEqual(512);
+      expect(result.model.length).toBeLessThanOrEqual(512);
+    }
+    expect(parseProviderTestResult(result)).toEqual(result);
+  });
+
+  it.each([
+    { latencyMs: -10, expectedLatencyMs: 0 },
+    { latencyMs: 12.9, expectedLatencyMs: 12 },
+    { latencyMs: Number.NaN, expectedLatencyMs: 0 },
+    { latencyMs: Number.POSITIVE_INFINITY, expectedLatencyMs: 0 },
+  ])(
+    "normalizes failure latency $latencyMs and satisfies the runtime contract",
+    ({ latencyMs, expectedLatencyMs }) => {
+      const result = createProviderTestFailure({
+        kind: "text",
+        model: `  ${"m".repeat(600)}  `,
+        code: "NETWORK_ERROR",
+        latencyMs,
+      });
+
+      expect(result.model).toBe("m".repeat(512));
+      expect(result.latencyMs).toBe(expectedLatencyMs);
+      expect(parseProviderTestResult(result)).toEqual(result);
+    },
+  );
+
+  it("produces contract-valid normalized failures from provider probes", async () => {
+    const result = await testTextProvider(
+      {
+        baseUrl: "https://example.test/v1",
+        apiKey: "failure-contract-secret",
+        model: `  ${"失".repeat(600)}  `,
+        timeoutMs: 5000,
+      },
+      vi.fn().mockResolvedValue(jsonResponse({ choices: [] })),
+    );
+
+    expect(result).toMatchObject({
+      ok: false,
+      kind: "text",
+      model: "失".repeat(512),
+      code: "INVALID_RESPONSE",
+    });
+    expect(parseProviderTestResult(result)).toEqual(result);
+  });
+
+  it.each([
+    {
+      label: "text preview",
+      response: (secret: string) =>
+        structuredTextResponse(
+          JSON.stringify({ message: `connected with Bearer ${secret}` }),
+        ),
+    },
+    {
+      label: "upstream model",
+      response: (secret: string) =>
+        structuredTextResponse('{"message":"连接成功"}', `vendor-${secret}`),
+    },
+  ])("rejects API-key reflection in $label", async ({ response }) => {
+    const secret = "sk-reflected-text-secret";
+    const result = await testTextProvider(
+      {
+        baseUrl: "https://example.test/v1",
+        apiKey: secret,
+        model: "configured-text-model",
+        timeoutMs: 5000,
+      },
+      vi.fn().mockResolvedValue(response(secret)),
+    );
+
+    expect(result).toMatchObject({
+      ok: false,
+      kind: "text",
+      model: "configured-text-model",
+      code: "INVALID_RESPONSE",
+    });
+    expect(parseProviderTestResult(result)).toEqual(result);
+    expect(JSON.stringify(result)).not.toContain(secret);
+    expect(JSON.stringify(result)).not.toContain(`Bearer ${secret}`);
   });
 
   it("preserves a configured provider base path when composing probe endpoints", async () => {
@@ -624,25 +771,26 @@ describe("provider connection probes", () => {
     vi.spyOn(Date, "now").mockReturnValueOnce(3_000).mockReturnValueOnce(3_800);
     const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(payload));
 
-    await expect(
-      testImageProvider(
-        {
-          baseUrl: "https://images.example.test/v1/",
-          apiKey: "image-key",
-          model: "configured-image-model",
-          size: "256x256",
-          quality: "standard",
-          timeoutMs: 5000,
-        },
-        fetchImpl,
-      ),
-    ).resolves.toEqual({
+    const result = await testImageProvider(
+      {
+        baseUrl: "https://images.example.test/v1/",
+        apiKey: "image-key",
+        model: "configured-image-model",
+        size: "256x256",
+        quality: "standard",
+        timeoutMs: 5000,
+      },
+      fetchImpl,
+    );
+
+    expect(result).toEqual({
       ok: true,
       kind: "image",
       model: "actual-image-model",
       latencyMs: 800,
       preview,
     });
+    expect(parseProviderTestResult(result)).toEqual(result);
 
     expect(JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body))).toEqual({
       model: "configured-image-model",
@@ -652,6 +800,110 @@ describe("provider connection probes", () => {
       n: 1,
     });
   });
+
+  it("bounds image success models with the configured fallback and satisfies the runtime contract", async () => {
+    const configuredModel = `  ${"图".repeat(600)}  `;
+    const result = await testImageProvider(
+      {
+        baseUrl: "https://images.example.test/v1",
+        apiKey: "image-contract-secret",
+        model: configuredModel,
+        size: "256x256",
+        quality: "standard",
+        timeoutMs: 5000,
+      },
+      vi.fn().mockResolvedValue(
+        jsonResponse({ model: "  ", data: [{ b64_json: pngBase64 }] }),
+      ),
+    );
+
+    expect(result).toMatchObject({
+      ok: true,
+      kind: "image",
+      model: "图".repeat(512),
+    });
+    expect(parseProviderTestResult(result)).toEqual(result);
+  });
+
+  it.each([
+    {
+      mime: "image/jpeg",
+      bytes: Buffer.from([0xff, 0xd8, 0xff, 0x00]),
+    },
+    {
+      mime: "image/webp",
+      bytes: Buffer.from("RIFF0000WEBP", "ascii"),
+    },
+    {
+      mime: "image/gif",
+      bytes: Buffer.from("GIF89a", "ascii"),
+    },
+  ])("accepts canonical $mime image signatures", async ({ mime, bytes }) => {
+    const b64Json = bytes.toString("base64");
+    const result = await testImageProvider(
+      {
+        baseUrl: "https://images.example.test/v1",
+        apiKey: "signature-secret",
+        model: "image-model",
+        size: "256x256",
+        quality: "standard",
+        timeoutMs: 5000,
+      },
+      vi.fn().mockResolvedValue(jsonResponse({ data: [{ b64_json: b64Json }] })),
+    );
+
+    expect(result).toMatchObject({
+      ok: true,
+      kind: "image",
+      model: "image-model",
+      preview: {
+        source: "data-url",
+        src: `data:${mime};base64,${b64Json}`,
+      },
+    });
+    expect(parseProviderTestResult(result)).toEqual(result);
+  });
+
+  it.each([
+    {
+      label: "image URL",
+      secret: "sk-reflected-image-url",
+      payload: (secret: string) => ({
+        data: [{ url: `https://cdn.example.test/test.png?token=${secret}` }],
+      }),
+    },
+    {
+      label: "image Base64 metadata",
+      secret: "ANSUhEUg",
+      payload: () => ({ data: [{ b64_json: pngBase64 }] }),
+    },
+  ])(
+    "rejects API-key reflection in $label",
+    async ({ secret, payload }) => {
+      const result = await testImageProvider(
+        {
+          baseUrl: "https://images.example.test/v1",
+          apiKey: secret,
+          model: "configured-image-model",
+          size: "256x256",
+          quality: "standard",
+          timeoutMs: 5000,
+        },
+        vi.fn().mockResolvedValue(jsonResponse(payload(secret))),
+      );
+
+      expect(result).toMatchObject({
+        ok: false,
+        kind: "image",
+        model: "configured-image-model",
+        code: "INVALID_RESPONSE",
+      });
+      expect(parseProviderTestResult(result)).toEqual(result);
+      expect(JSON.stringify(result)).not.toContain(secret);
+      expect(JSON.stringify(result)).not.toContain(`Bearer ${secret}`);
+      expect(JSON.stringify(result)).not.toContain(pngBase64);
+    },
+  );
 
   it.each([
     "aW1hZ2U=",
