@@ -82,13 +82,11 @@ function apiKeyPlaceholder(configured: boolean): string {
 
 function localTestFailure(
   kind: ProviderTestKind,
-  model: string,
   code: "NETWORK_ERROR" | "INVALID_RESPONSE",
 ): ProviderTestFailure {
   return {
     ok: false,
     kind,
-    ...(model.trim() ? { model: model.trim() } : {}),
     code,
     message:
       code === "NETWORK_ERROR"
@@ -207,7 +205,7 @@ export function ProviderSettingsForm() {
         if (!result || result.kind !== kind) {
           setTestResults((current) => ({
             ...current,
-            [kind]: localTestFailure(kind, draft.model, "INVALID_RESPONSE"),
+            [kind]: localTestFailure(kind, "INVALID_RESPONSE"),
           }));
           return;
         }
@@ -239,7 +237,7 @@ export function ProviderSettingsForm() {
       if (action === "test") {
         setTestResults((current) => ({
           ...current,
-          [kind]: localTestFailure(kind, draft.model, "NETWORK_ERROR"),
+          [kind]: localTestFailure(kind, "NETWORK_ERROR"),
         }));
       } else {
         setFeedback({

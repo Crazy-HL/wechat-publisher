@@ -10,6 +10,61 @@ import { parseProviderTestResult } from "@/modules/settings/provider-test-contra
 const pngBase64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nK0AAAAASUVORK5CYII=";
 const nonCanonicalPngBase64 = `${pngBase64.slice(0, -2)}J=`;
+const validImageFixtures = [
+  {
+    mime: "image/png",
+    base64:
+      "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEUlEQVR4nGP438DwH4YZkDkAw/4O9VRM124AAAAASUVORK5CYII=",
+  },
+  {
+    mime: "image/jpeg",
+    base64:
+      "/9j/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAACAAMDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAAB//EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AL4AeKr/2Q==",
+  },
+  {
+    mime: "image/webp",
+    base64:
+      "UklGRjwAAABXRUJQVlA4IDAAAAAQAgCdASoDAAIAAUAmJaACdLoB+AH4AAPIAP7qKv/98CWlQN/yBf/bQzqhL/fMAAA=",
+  },
+  {
+    mime: "image/gif",
+    base64: "R0lGODlhAwACAIAAAExpcf+AACH5BAUAAAAALAAAAAADAAIAAAICjF8AOw==",
+  },
+] as const;
+
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngWithText(text: string): string {
+  const png = Buffer.from(pngBase64, "base64");
+  const iendOffset = png.length - 12;
+  const type = Buffer.from("tEXt", "ascii");
+  const data = Buffer.from(`comment\0${text}`, "utf8");
+  const chunk = Buffer.alloc(12 + data.length);
+  chunk.writeUInt32BE(data.length, 0);
+  type.copy(chunk, 4);
+  data.copy(chunk, 8);
+  chunk.writeUInt32BE(crc32(Buffer.concat([type, data])), 8 + data.length);
+  return Buffer.concat([
+    png.subarray(0, iendOffset),
+    chunk,
+    png.subarray(iendOffset),
+  ]).toString("base64");
+}
+
+function percentEncodeAll(value: string): string {
+  return [...Buffer.from(value, "utf8")]
+    .map((byte) => `%${byte.toString(16).padStart(2, "0")}`)
+    .join("");
+}
 
 function jsonResponse(value: unknown, status = 200) {
   return new Response(JSON.stringify(value), {
@@ -288,6 +343,102 @@ describe("provider connection probes", () => {
     expect(parseProviderTestResult(result)).toEqual(result);
     expect(JSON.stringify(result)).not.toContain(secret);
     expect(JSON.stringify(result)).not.toContain(`Bearer ${secret}`);
+  });
+
+  it.each([
+    {
+      label: "percent-encoded API key",
+      reflected: (secret: string) => percentEncodeAll(secret),
+    },
+    {
+      label: "percent-encoded Bearer credential",
+      reflected: (secret: string) => percentEncodeAll(`Bearer ${secret}`),
+    },
+    {
+      label: "canonical Base64 API key",
+      reflected: (secret: string) => Buffer.from(secret).toString("base64"),
+    },
+    {
+      label: "canonical Base64 Bearer credential",
+      reflected: (secret: string) =>
+        Buffer.from(`Bearer ${secret}`).toString("base64"),
+    },
+  ])("rejects $label in provider-returned text", async ({ reflected }) => {
+    const secret = "sk-encoded-text-secret";
+    const result = await testTextProvider(
+      {
+        baseUrl: "https://example.test/v1",
+        apiKey: secret,
+        model: "configured-text-model",
+        timeoutMs: 5000,
+      },
+      vi
+        .fn()
+        .mockResolvedValue(
+          structuredTextResponse(
+            JSON.stringify({ message: `connected: ${reflected(secret)}` }),
+          ),
+        ),
+    );
+
+    expect(result).toMatchObject({
+      ok: false,
+      kind: "text",
+      model: "configured-text-model",
+      code: "INVALID_RESPONSE",
+    });
+    expect(JSON.stringify(result)).not.toContain(secret);
+    expect(JSON.stringify(result)).not.toContain(reflected(secret));
+  });
+
+  it("safely scans malformed percent encodings in a large-ish bounded response", async () => {
+    const secret = "sk-bounded-percent-secret";
+    const reflected = percentEncodeAll(`Bearer ${secret}`);
+    const result = await testTextProvider(
+      {
+        baseUrl: "https://example.test/v1",
+        apiKey: secret,
+        model: "configured-text-model",
+        timeoutMs: 5000,
+      },
+      vi.fn().mockResolvedValue(
+        structuredTextResponse(
+          JSON.stringify({
+            message: `%E0%A4%A%ZZ${"x".repeat(24_000)}${reflected}`,
+          }),
+        ),
+      ),
+    );
+
+    expect(result).toMatchObject({
+      ok: false,
+      kind: "text",
+      code: "INVALID_RESPONSE",
+    });
+    expect(JSON.stringify(result)).not.toContain(secret);
+    expect(JSON.stringify(result)).not.toContain(reflected);
+  });
+
+  it("does not reject harmless malformed percent encodings", async () => {
+    const result = await testTextProvider(
+      {
+        baseUrl: "https://example.test/v1",
+        apiKey: "sk-safe-malformed-percent",
+        model: "configured-text-model",
+        timeoutMs: 5000,
+      },
+      vi
+        .fn()
+        .mockResolvedValue(
+          structuredTextResponse(JSON.stringify({ message: "连接%E0%A4%A%ZZ成功" })),
+        ),
+    );
+
+    expect(result).toMatchObject({
+      ok: true,
+      kind: "text",
+      preview: { text: "连接%E0%A4%A%ZZ成功", truncated: false },
+    });
   });
 
   it("preserves a configured provider base path when composing probe endpoints", async () => {
@@ -751,8 +902,6 @@ describe("provider connection probes", () => {
       preview: {
         source: "url",
         src: "https://cdn.example.test/test.png?signature=abc",
-        width: 256,
-        height: 256,
       },
     },
     {
@@ -763,8 +912,8 @@ describe("provider connection probes", () => {
       preview: {
         source: "data-url",
         src: `data:image/png;base64,${pngBase64}`,
-        width: 256,
-        height: 256,
+        width: 1,
+        height: 1,
       },
     },
   ])("returns a safe image preview for $preview.source", async ({ payload, preview }) => {
@@ -825,21 +974,9 @@ describe("provider connection probes", () => {
     expect(parseProviderTestResult(result)).toEqual(result);
   });
 
-  it.each([
-    {
-      mime: "image/jpeg",
-      bytes: Buffer.from([0xff, 0xd8, 0xff, 0x00]),
-    },
-    {
-      mime: "image/webp",
-      bytes: Buffer.from("RIFF0000WEBP", "ascii"),
-    },
-    {
-      mime: "image/gif",
-      bytes: Buffer.from("GIF89a", "ascii"),
-    },
-  ])("accepts canonical $mime image signatures", async ({ mime, bytes }) => {
-    const b64Json = bytes.toString("base64");
+  it.each(validImageFixtures)(
+    "accepts a structurally valid $mime image and reports its actual dimensions",
+    async ({ mime, base64: b64Json }) => {
     const result = await testImageProvider(
       {
         baseUrl: "https://images.example.test/v1",
@@ -859,9 +996,51 @@ describe("provider connection probes", () => {
       preview: {
         source: "data-url",
         src: `data:${mime};base64,${b64Json}`,
+        width: 3,
+        height: 2,
       },
     });
     expect(parseProviderTestResult(result)).toEqual(result);
+    },
+  );
+
+  it.each([
+    {
+      mime: "image/png",
+      bytes: Buffer.from(pngBase64, "base64").subarray(0, 24),
+    },
+    {
+      mime: "image/jpeg",
+      bytes: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]),
+    },
+    {
+      mime: "image/webp",
+      bytes: Buffer.from([0x52, 0x49, 0x46, 0x46, 0x04, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]),
+    },
+    {
+      mime: "image/gif",
+      bytes: Buffer.from("GIF89a", "ascii"),
+    },
+  ])("rejects a truncated/header-only $mime stub", async ({ bytes }) => {
+    const result = await testImageProvider(
+      {
+        baseUrl: "https://images.example.test/v1",
+        apiKey: "truncated-image-secret",
+        model: "image-model",
+        size: "256x256",
+        quality: "standard",
+        timeoutMs: 5000,
+      },
+      vi.fn().mockResolvedValue(
+        jsonResponse({ data: [{ b64_json: bytes.toString("base64") }] }),
+      ),
+    );
+
+    expect(result).toMatchObject({
+      ok: false,
+      kind: "image",
+      code: "INVALID_RESPONSE",
+    });
   });
 
   it.each([
@@ -904,6 +1083,93 @@ describe("provider connection probes", () => {
       expect(JSON.stringify(result)).not.toContain(pngBase64);
     },
   );
+
+  it.each([
+    {
+      label: "percent-encoded URL API key",
+      url: (secret: string) =>
+        `https://cdn.example.test/test.png?token=${percentEncodeAll(secret)}`,
+    },
+    {
+      label: "percent-encoded URL Bearer credential",
+      url: (secret: string) =>
+        `https://cdn.example.test/test.png?authorization=${percentEncodeAll(`Bearer ${secret}`)}`,
+    },
+    {
+      label: "canonical Base64 URL API key",
+      url: (secret: string) =>
+        `https://cdn.example.test/test.png?token=${Buffer.from(secret).toString("base64")}`,
+    },
+  ])("rejects $label", async ({ url }) => {
+    const secret = "sk-encoded-image-url-secret";
+    const reflectedUrl = url(secret);
+    const result = await testImageProvider(
+      {
+        baseUrl: "https://images.example.test/v1",
+        apiKey: secret,
+        model: "configured-image-model",
+        size: "256x256",
+        quality: "standard",
+        timeoutMs: 5000,
+      },
+      vi
+        .fn()
+        .mockResolvedValue(jsonResponse({ data: [{ url: reflectedUrl }] })),
+    );
+
+    expect(result).toMatchObject({
+      ok: false,
+      kind: "image",
+      code: "INVALID_RESPONSE",
+    });
+    expect(JSON.stringify(result)).not.toContain(secret);
+    expect(JSON.stringify(result)).not.toContain(reflectedUrl);
+  });
+
+  it("rejects credentials embedded in decoded image metadata", async () => {
+    const secret = "sk-image-byte-secret";
+    const b64Json = pngWithText(`Bearer ${secret}`);
+    const result = await testImageProvider(
+      {
+        baseUrl: "https://images.example.test/v1",
+        apiKey: secret,
+        model: "configured-image-model",
+        size: "256x256",
+        quality: "standard",
+        timeoutMs: 5000,
+      },
+      vi.fn().mockResolvedValue(jsonResponse({ data: [{ b64_json: b64Json }] })),
+    );
+
+    expect(result).toMatchObject({
+      ok: false,
+      kind: "image",
+      code: "INVALID_RESPONSE",
+    });
+    expect(JSON.stringify(result)).not.toContain(secret);
+    expect(JSON.stringify(result)).not.toContain(b64Json);
+  });
+
+  it("accepts a large-ish bounded image after credential scanning", async () => {
+    const b64Json = pngWithText("safe metadata ".repeat(24_000));
+    const result = await testImageProvider(
+      {
+        baseUrl: "https://images.example.test/v1",
+        apiKey: "sk-large-bounded-image-secret",
+        model: "configured-image-model",
+        size: "256x256",
+        quality: "standard",
+        timeoutMs: 5000,
+      },
+      vi.fn().mockResolvedValue(jsonResponse({ data: [{ b64_json: b64Json }] })),
+    );
+
+    expect(result).toMatchObject({
+      ok: true,
+      kind: "image",
+      preview: { source: "data-url", width: 1, height: 1 },
+    });
+  });
 
   it.each([
     "aW1hZ2U=",

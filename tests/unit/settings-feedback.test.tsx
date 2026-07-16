@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BrandProfileForm } from "@/app/settings/brand-profile-form";
 import { ProviderSettingsForm } from "@/app/settings/provider-settings-form";
+import { parseProviderTestResult } from "@/modules/settings/provider-test-contract";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -264,6 +265,41 @@ describe("settings feedback announcements", () => {
     expect(alert).not.toHaveTextContent("must-not-render");
   });
 
+  it("omits an overlong credential-bearing draft model from malformed-response fallbacks", async () => {
+    const secret = "sk-local-malformed-secret";
+    const draftModel = `model-${secret}-${"m".repeat(600)}`;
+    mockFetch(
+      jsonResponse({ text: null, image: null }),
+      jsonResponse({ ok: true, secret: "must-not-render" }),
+    );
+    render(<ProviderSettingsForm />);
+
+    const button = await screen.findByRole("button", { name: "测试文本模型" });
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.change(screen.getByLabelText("文本模型名"), {
+      target: { value: draftModel },
+    });
+    fireEvent.change(screen.getByLabelText("文本 API Key"), {
+      target: { value: secret },
+    });
+    fireEvent.click(button);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("INVALID_RESPONSE");
+    expect(alert).not.toHaveTextContent("模型：");
+    expect(alert).not.toHaveTextContent(secret);
+    expect(alert).not.toHaveTextContent(draftModel);
+    expect(
+      parseProviderTestResult({
+        ok: false,
+        kind: "text",
+        code: "INVALID_RESPONSE",
+        message: "无法读取模型测试结果。",
+        suggestion: "重新测试；持续失败时检查服务端脱敏日志。",
+      }),
+    ).not.toBeNull();
+  });
+
   it("uses the same safe fallback for a non-JSON test response", async () => {
     mockFetch(
       jsonResponse({ text: null, image: null }),
@@ -282,6 +318,42 @@ describe("settings feedback announcements", () => {
     expect(alert).toHaveTextContent("INVALID_RESPONSE");
     expect(alert).toHaveTextContent("无法读取模型测试结果");
     expect(alert).not.toHaveTextContent("must-not-render");
+  });
+
+  it("omits an overlong credential-bearing draft model from network fallbacks", async () => {
+    const secret = "sk-local-network-secret";
+    const draftModel = `model-${secret}-${"m".repeat(600)}`;
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ text: null, image: null }))
+      .mockRejectedValueOnce(new Error(`network failed with ${secret}`));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<ProviderSettingsForm />);
+
+    const button = await screen.findByRole("button", { name: "测试文本模型" });
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.change(screen.getByLabelText("文本模型名"), {
+      target: { value: draftModel },
+    });
+    fireEvent.change(screen.getByLabelText("文本 API Key"), {
+      target: { value: secret },
+    });
+    fireEvent.click(button);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("NETWORK_ERROR");
+    expect(alert).not.toHaveTextContent("模型：");
+    expect(alert).not.toHaveTextContent(secret);
+    expect(alert).not.toHaveTextContent(draftModel);
+    expect(
+      parseProviderTestResult({
+        ok: false,
+        kind: "text",
+        code: "NETWORK_ERROR",
+        message: "无法连接模型测试接口。",
+        suggestion: "确认应用正在运行并检查本机网络后重试。",
+      }),
+    ).not.toBeNull();
   });
 
   it("posts current unsaved drafts and omits blank keys for stored-key fallback", async () => {

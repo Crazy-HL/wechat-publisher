@@ -51,6 +51,8 @@ describe("ProviderTestResultCard", () => {
     const status = screen.getByRole("status");
     const image = screen.getByRole("img", { name: "图片模型测试缩略图" });
     expect(status).toHaveTextContent("图片模型连接成功");
+    expect(status).toHaveTextContent("actual-image-model");
+    expect(status).toHaveTextContent("800 毫秒");
     expect(status).toHaveTextContent("256 × 256");
     expect(image).toHaveAttribute("src", pngDataUrl);
 
@@ -84,5 +86,52 @@ describe("ProviderTestResultCard", () => {
     expect(alert).toHaveTextContent("重新复制 API Key");
     fireEvent.click(screen.getByRole("button", { name: "重新测试文本模型" }));
     expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it("disables retry and exposes the testing label while retrying", () => {
+    const onRetry = vi.fn();
+    render(
+      <ProviderTestResultCard
+        result={{
+          ok: false,
+          kind: "text",
+          code: "NETWORK_ERROR",
+          message: "应用无法连接供应商。",
+          suggestion: "检查网络、代理、DNS 和 Base URL。",
+        }}
+        retrying
+        onRetry={onRetry}
+      />,
+    );
+
+    const retry = screen.getByRole("button", {
+      name: "正在测试文本模型…",
+    });
+    expect(retry).toBeDisabled();
+    fireEvent.click(retry);
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it("does not send a referrer when loading a remote image thumbnail", () => {
+    render(
+      <ProviderTestResultCard
+        result={{
+          ok: true,
+          kind: "image",
+          model: "remote-image-model",
+          latencyMs: 20,
+          preview: {
+            source: "url",
+            src: "https://cdn.example.test/test.png?signature=abc",
+          },
+        }}
+        retrying={false}
+        onRetry={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getByRole("img", { name: "图片模型测试缩略图" }),
+    ).toHaveAttribute("referrerpolicy", "no-referrer");
   });
 });

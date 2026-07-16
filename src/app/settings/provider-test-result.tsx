@@ -33,6 +33,7 @@ function ImagePreview({ src }: { src: string }) {
     <img
       src={src}
       alt="图片模型测试缩略图"
+      referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
       style={{
         display: "block",

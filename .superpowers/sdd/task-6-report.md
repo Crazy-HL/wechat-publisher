@@ -1,0 +1,586 @@
+# Task 6: Full Regression Verification Report
+
+- **Date:** 2026-07-16 (Asia/Shanghai)
+- **Worktree:** `/Users/hl/Documents/gzh-skill/.worktrees/ai-provider-test-feedback`
+- **Branch:** `codex/ai-provider-test-feedback`
+- **HEAD:** `d2358177bf9567e00fc7abab58eb48793f44013d`
+- **Node:** `v24.18.0` (`node --version`, exit 0)
+- **npm:** `11.16.0` (`npm --version`, exit 0)
+- **Overall status:** **PASS**, with one non-fatal lint warning and one non-fatal Next.js workspace-root warning documented below.
+- **Task 6 commit:** None created, as required.
+
+## 1. Focused feature suite
+
+Command (run exactly as specified):
+
+```bash
+npx vitest run \
+  tests/unit/provider-test-contract.test.ts \
+  tests/unit/provider-test.test.ts \
+  tests/unit/provider-test-result.test.tsx \
+  tests/unit/settings-feedback.test.tsx \
+  tests/integration/settings-service.test.ts
+```
+
+- **Exit code:** 0
+- **Result:** PASS
+- **Clean result:** 5/5 test files passed; 136/136 tests passed.
+- **Duration reported by Vitest:** 632ms.
+
+## 2. Complete unit and integration suite
+
+Command:
+
+```bash
+npm test
+```
+
+- **Exit code:** 0
+- **Result:** PASS
+- **Clean result:** 35/35 test files passed; 305/305 tests passed.
+- **Duration reported by Vitest:** 9.13s.
+
+## 3. Static quality gates
+
+### Typecheck
+
+Command:
+
+```bash
+npm run typecheck
+```
+
+- **Exit code:** 0
+- **Result:** PASS
+- **Output:** `tsc --noEmit` completed without diagnostics.
+
+### Lint
+
+Command:
+
+```bash
+npm run lint
+```
+
+- **Exit code:** 0
+- **Result:** PASS with warning
+- **Output:** ESLint reported 0 errors and 1 warning:
+  - `src/modules/settings/provider-test-contract.ts:118:14`
+  - `'_codePoint' is assigned a value but never used`
+  - Rule: `@typescript-eslint/no-unused-vars`
+- This warning does not fail the repository lint command, but it is retained as a concern rather than silently corrected because Task 6 is verification-only.
+
+## 4. Production build
+
+Command:
+
+```bash
+npm run build
+```
+
+- **Exit code:** 0
+- **Result:** PASS
+- **Relevant output:**
+  - Prebuild confirmed: `Next.js 16.2.10 TypeScript metadata is canonical.`
+  - Next.js 16.2.10 production build compiled successfully.
+  - TypeScript phase finished successfully.
+  - 12/12 static pages generated.
+  - Route manifest included `/api/settings/providers/test` and `/settings`.
+- **Non-fatal warning:** Next.js inferred `/Users/hl/Documents/gzh-skill/package-lock.json` as the workspace root because it detected the worktree lockfile as an additional lockfile. No lockfile was modified.
+
+## 5. Required final diff commands
+
+### Working-tree whitespace check
+
+Command:
+
+```bash
+git diff --check
+```
+
+- **Exit code:** 0
+- **Output:** none
+- **Result:** PASS
+
+### Branch whitespace check
+
+Command:
+
+```bash
+git diff --check main...HEAD
+```
+
+- **Exit code:** 0
+- **Output:** none
+- **Result:** PASS
+
+### Required short status
+
+Command:
+
+```bash
+git status --short
+```
+
+- **Exit code:** 0
+- **Output:** none
+- **Result at the time of the prescribed check:** clean working tree.
+
+### Required focused production diff
+
+Command:
+
+```bash
+git diff main...HEAD -- src/modules/settings/provider-test.ts src/app/api/settings/providers/test/route.ts src/app/settings/provider-settings-form.tsx src/app/settings/provider-test-result.tsx
+```
+
+- **Exit code:** 0
+- **Result:** The command produced the expected provider-test feature diff. Targeted security and persistence inspections of these files are recorded below.
+
+## 6. Branch/base status and changed-file audit
+
+Additional branch status evidence:
+
+```text
+## codex/ai-provider-test-feedback
+```
+
+The branch had no staged, unstaged, or untracked entries at the prescribed status check.
+
+Base comparison:
+
+- `main`: `fd462f034359559eb0eda4951c84d4d04d27615d`
+- `git merge-base main HEAD`: `fd462f034359559eb0eda4951c84d4d04d27615d`
+- Required fixed starting point: `fd462f034359559eb0eda4951c84d4d04d27615d`
+- Therefore `main...HEAD` uses exactly the stated branch starting point; there is no unrelated movement on local `main` to account for.
+- The name-status lists for `main...HEAD` and `fd462f034359559eb0eda4951c84d4d04d27615d...HEAD` were byte-for-byte identical (`cmp` exit 0).
+
+Changed files relative to both comparison bases:
+
+```text
+M  src/app/api/settings/providers/test/route.ts
+M  src/app/settings/provider-settings-form.tsx
+A  src/app/settings/provider-test-result.tsx
+A  src/modules/settings/provider-test-contract.ts
+M  src/modules/settings/provider-test.ts
+M  tests/integration/settings-service.test.ts
+A  tests/unit/provider-test-contract.test.ts
+A  tests/unit/provider-test-result.test.tsx
+M  tests/unit/provider-test.test.ts
+M  tests/unit/settings-feedback.test.tsx
+```
+
+Scope assessment:
+
+- These 10 files exactly match the files declared by Task 1 through Task 5 briefs.
+- Explicit set comparison found no unexpected changed files and no missing planned files.
+- Diff summary: 10 files changed, 2,345 insertions, 281 deletions.
+- `package-lock.json` and nested `package-lock.json` path checks produced no changed paths.
+- No forbidden unrelated file appears in the branch diff.
+
+Commits already present from Tasks 1-5:
+
+```text
+d235817 feat: show provider test feedback in settings
+7c77f97 feat: render provider test result cards
+0a292a4 feat: expose structured provider test results
+b13575f fix: harden provider probe result safety
+1e5d938 feat: return provider test previews and diagnostics
+df9d090 fix: harden provider test result validation
+50ce9ad feat: define provider test result contract
+```
+
+Task 6 created no commit and did not amend or revert these commits.
+
+## 7. Secret/logging inspection
+
+Explicit searches were run across all files changed by `main...HEAD` and across added diff lines for logging identifiers (`console`, `logger`, `logging`, or `log`).
+
+- **Logging identifier matches:** none.
+- A broader call-pattern search matched only `fireEvent.error(image)` in `tests/unit/provider-test-result.test.tsx:57`; this is a Testing Library event simulation, not application logging.
+- Added-line searches for `apiKey`, `authorization`, `b64_json`, and `preview.src` showed functional settings, request-header, validation, image-preview, and regression-test usage only.
+- Because no logging statement exists in the changed files or added diff lines, no logging statement contains `apiKey`, `authorization`, `b64_json`, or `preview.src`.
+- **Result:** PASS; no secret/preview logging regression found.
+
+## 8. Provider-test API persistence inspection
+
+Inspected file:
+
+```text
+src/app/api/settings/providers/test/route.ts
+```
+
+Service-method call search found only:
+
+```text
+line 65: service.getSecret(namespace, apiKey)
+```
+
+A targeted search for settings write patterns (`set`, `save`, `update`, `write`, `upsert`, `delete`, `create`, `put`, `patch`, `setSecret`, `saveProvider`, `updateProvider`, and `writeSettings`) produced no matches in the route.
+
+- The route reads an existing secret only when the submitted draft omits an API key.
+- It invokes `testTextProvider` or `testImageProvider` and returns the result.
+- It does not call a settings write method.
+- **Result:** PASS; no persistence regression found.
+
+## 9. Final assessment and concerns
+
+### Gate summary
+
+- Focused feature suite: **PASS** (5 files, 136 tests, exit 0)
+- Full suite: **PASS** (35 files, 305 tests, exit 0)
+- Typecheck: **PASS** (exit 0)
+- Lint: **PASS with 1 warning** (exit 0)
+- Production build: **PASS with workspace-root warning** (exit 0)
+- `git diff --check`: **PASS** (exit 0, no output)
+- `git diff --check main...HEAD`: **PASS** (exit 0, no output)
+- Changed-file scope: **PASS** (exactly 10 planned files; no package-lock change)
+- Sensitive logging inspection: **PASS**
+- Provider-test route persistence inspection: **PASS**
+
+### Concerns retained for the controller
+
+1. ESLint emits the non-fatal unused-variable warning at `src/modules/settings/provider-test-contract.ts:118:14` for `_codePoint`.
+2. Next.js emits a non-fatal multiple-lockfile/workspace-root inference warning during build.
+
+No gate failed, no source/test correction was attempted, and no verification commit was created.
+
+## Task 1 Lint Correction
+
+Task 6 verification's Task 1-owned ESLint warning was corrected in `5947f4b` (`fix: clear provider contract lint warning`). RED: focused ESLint reported one `@typescript-eslint/no-unused-vars` warning at `provider-test-contract.ts:118:14`. GREEN: focused contract tests passed 17/17, focused ESLint completed with no findings, and `npm run typecheck` passed. The correction preserves Unicode code-point iteration and the 200-code-point early exit.
+
+---
+
+# Final Re-verification at `5947f4b` — Supersedes Earlier Gate Summary
+
+> **Superseding status:** This section records the complete fresh Task 6 re-verification requested after the Task 1 lint correction. Its results supersede the earlier gate summary and earlier lint concern in this report.
+
+- **Date:** 2026-07-16 (Asia/Shanghai)
+- **Worktree:** `/Users/hl/Documents/gzh-skill/.worktrees/ai-provider-test-feedback`
+- **Branch:** `codex/ai-provider-test-feedback`
+- **Verified HEAD:** `5947f4b84017bc7d806131836f6026746e287619`
+- **HEAD subject:** `fix: clear provider contract lint warning`
+- **Node:** `v24.18.0`
+- **npm:** `11.16.0`
+- **Overall final status:** **PASS**
+- **Task 6 re-verification commit:** None created.
+
+## Final focused feature suite
+
+Command rerun exactly from the brief:
+
+```bash
+npx vitest run \
+  tests/unit/provider-test-contract.test.ts \
+  tests/unit/provider-test.test.ts \
+  tests/unit/provider-test-result.test.tsx \
+  tests/unit/settings-feedback.test.tsx \
+  tests/integration/settings-service.test.ts
+```
+
+- **Exit code:** 0
+- **Result:** PASS
+- **Evidence:** 5/5 test files passed; 136/136 tests passed.
+- **Vitest duration:** 587ms.
+
+## Final complete test suite
+
+Command:
+
+```bash
+npm test
+```
+
+- **Exit code:** 0
+- **Result:** PASS
+- **Evidence:** 35/35 test files passed; 305/305 tests passed.
+- **Vitest duration:** 9.47s.
+
+## Final static quality gates
+
+### Typecheck
+
+Command:
+
+```bash
+npm run typecheck
+```
+
+- **Exit code:** 0
+- **Result:** PASS
+- **Evidence:** `tsc --noEmit` completed without diagnostics.
+
+### Full lint
+
+Command:
+
+```bash
+npm run lint
+```
+
+- **Exit code:** 0
+- **Result:** **PASS, warning-free**
+- **Evidence:** Output contained only the npm script header and `eslint .`; ESLint printed no errors and no warnings.
+- The earlier `_codePoint` warning is no longer present at HEAD `5947f4b84017bc7d806131836f6026746e287619`.
+
+## Final production build
+
+Command:
+
+```bash
+npm run build
+```
+
+- **Exit code:** 0
+- **Result:** PASS
+- **Evidence:**
+  - Prebuild confirmed canonical Next.js 16.2.10 TypeScript metadata.
+  - Production compilation completed successfully.
+  - TypeScript completed successfully.
+  - 12/12 static pages generated.
+  - Final route manifest included `/api/settings/providers/test` and `/settings`.
+
+### Known build warning classification
+
+The Next.js multiple-lockfile/workspace-root warning remains. It reports that Next.js selected `/Users/hl/Documents/gzh-skill/package-lock.json` as the inferred root while also detecting `/Users/hl/Documents/gzh-skill/.worktrees/ai-provider-test-feedback/package-lock.json`.
+
+- Both lockfiles exist because this verification runs in a Git worktree nested under the parent repository path.
+- Neither the branch diff nor the working-tree diff contains a `package-lock.json` change.
+- The warning concerns workspace-root inference from the local nested-worktree layout; it is **environmental and non-feature-related**.
+- It is non-fatal and did not prevent the production build from completing with exit code 0.
+
+## Final required diff/status commands
+
+### `git diff --check`
+
+- **Exit code:** 0
+- **Output:** none
+- **Result:** PASS
+
+### `git diff --check main...HEAD`
+
+- **Exit code:** 0
+- **Output:** none
+- **Result:** PASS
+
+### `git status --short`
+
+- **Exit code:** 0
+- **Output:** none
+- **Result at prescribed check:** clean working tree.
+
+### Focused production diff
+
+Command rerun exactly:
+
+```bash
+git diff main...HEAD -- src/modules/settings/provider-test.ts src/app/api/settings/providers/test/route.ts src/app/settings/provider-settings-form.tsx src/app/settings/provider-test-result.tsx
+```
+
+- **Exit code:** 0
+- **Result:** Produced the expected provider-test feature diff for fresh inspection.
+
+## Final branch/base and changed-file scope audit
+
+- `main`: `fd462f034359559eb0eda4951c84d4d04d27615d`
+- `git merge-base main HEAD`: `fd462f034359559eb0eda4951c84d4d04d27615d`
+- Stated branch starting point: `fd462f034359559eb0eda4951c84d4d04d27615d`
+- `main...HEAD` and `fd462f034359559eb0eda4951c84d4d04d27615d...HEAD` produced identical changed-file lists, so there is no unrelated local-main movement in this comparison.
+
+Changed files:
+
+```text
+M  src/app/api/settings/providers/test/route.ts
+M  src/app/settings/provider-settings-form.tsx
+A  src/app/settings/provider-test-result.tsx
+A  src/modules/settings/provider-test-contract.ts
+M  src/modules/settings/provider-test.ts
+M  tests/integration/settings-service.test.ts
+A  tests/unit/provider-test-contract.test.ts
+A  tests/unit/provider-test-result.test.tsx
+M  tests/unit/provider-test.test.ts
+M  tests/unit/settings-feedback.test.tsx
+```
+
+- Explicit expected-vs-actual set comparison found no unexpected files and no missing planned files.
+- Scope remains exactly the 10 files owned by Tasks 1-5.
+- Updated branch diff summary: 10 files changed, 2,346 insertions, 281 deletions.
+- Commit `5947f4b` changes only `src/modules/settings/provider-test-contract.ts` (2 insertions, 1 deletion) to clear the lint warning.
+- No branch or working-tree `package-lock.json` change exists.
+
+## Final sensitive-logging inspection
+
+Fresh searches across all changed files and added diff lines found no logging identifiers or statements (`console`, `logger`, `logging`, or `log`). Separate inspection located the expected functional occurrences of `apiKey`, `authorization`, `b64_json`, and `preview.src` in provider settings, authorization headers, credential-reflection validation, image preview construction/rendering, and tests.
+
+- No logging statement contains `apiKey`.
+- No logging statement contains `authorization`.
+- No logging statement contains `b64_json`.
+- No logging statement contains `preview.src`.
+- **Result:** PASS; no sensitive-logging regression found.
+
+## Final provider-test route non-persistence inspection
+
+Fresh inspection of `src/app/api/settings/providers/test/route.ts` found only this settings-service method call:
+
+```text
+line 65: service.getSecret(namespace, apiKey)
+```
+
+A targeted search for settings write methods/patterns (`set`, `save`, `update`, `write`, `upsert`, `delete`, `create`, `put`, `patch`, `setSecret`, `saveProvider`, `updateProvider`, and `writeSettings`) produced no route matches.
+
+- The route may read an existing secret when the submitted draft omits one.
+- It calls the text or image provider tester and returns the result.
+- It does not call a settings write method.
+- **Result:** PASS; no persistence regression found.
+
+## Superseding final gate summary
+
+- Focused feature suite: **PASS** — 5/5 files, 136/136 tests, exit 0.
+- Full test suite: **PASS** — 35/35 files, 305/305 tests, exit 0.
+- Typecheck: **PASS** — no diagnostics, exit 0.
+- Full lint: **PASS, warning-free** — no errors or warnings, exit 0.
+- Production build: **PASS** — exit 0.
+- Diff checks: **PASS** — both exit 0 with no output.
+- Status and changed-file scope: **PASS** — clean; exactly 10 planned files; no lockfile change.
+- Sensitive-logging inspection: **PASS**.
+- Route non-persistence inspection: **PASS**.
+- Task 6 re-verification commit: **none**.
+
+### Final concerns
+
+- The only remaining observation is the non-fatal Next.js multiple-lockfile/workspace-root warning. Evidence above classifies it as environmental to the nested Git worktree layout and unrelated to the provider-test feature.
+- No quality gate failed and no feature-related concern remains from this re-verification.
+
+---
+
+# Final-review fix pass — 2026-07-16
+
+## Root causes and data flow
+
+1. Provider-returned model/content/URL/Base64 strings flowed through `reflectsCredential`, which only performed literal substring checks. Percent-encoded and canonical Base64 credential reflections therefore survived, while image bytes were never inspected after Base64 decoding.
+2. Base64 images were accepted from magic prefixes alone. The image success path then parsed `settings.size` and presented the configured request dimensions as output dimensions; URL previews received the same asserted dimensions without fetching/verifying bytes.
+3. `ProviderSettingsForm` built local malformed-response/network failures by directly spreading `draft.model` into an asserted `ProviderTestFailure`, bypassing the shared runtime schema and allowing overlong or credential-bearing drafts into held/rendered results.
+4. Result-card behavior already rendered image model/latency and disabled/renamed retry while retrying, but those contracts lacked direct assertions. Remote thumbnails also lacked a no-referrer policy.
+
+## Exact RED evidence
+
+### Credential recovery, structural image verification, and truthful dimensions
+
+Command:
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts
+```
+
+Expected RED result: exit 1; **1 file failed, 19 tests failed, 81 passed (100 total)**. The failures proved that percent-encoded and canonical Base64 text/URL credentials were accepted, malformed-percent bounded scanning missed the reflected credential, URL previews echoed `256 × 256`, Base64 images echoed configured dimensions instead of actual dimensions, PNG/JPEG/WebP/GIF header-only stubs were accepted, and decoded PNG metadata containing the API key was returned.
+
+Additional bounded-input RED command:
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts -t "large-ish bounded image"
+```
+
+Expected RED result: exit 1; **1 failed, 100 skipped**. The first bounded detector implementation conservatively rejected a safe ~300 KiB PNG, exposing an over-broad text-size guard on Base64 image payloads.
+
+### Local fallback runtime contract
+
+Command:
+
+```bash
+npx vitest run tests/unit/settings-feedback.test.tsx -t "credential-bearing draft model"
+```
+
+Expected RED result: exit 1; **2 failed, 13 skipped**. Both malformed-response and network fallback alerts rendered `模型：model-sk-local-...` followed by the overlong draft, proving secret/model leakage from the local asserted failure object.
+
+### Result-card defense in depth
+
+Command:
+
+```bash
+npx vitest run tests/unit/provider-test-result.test.tsx
+```
+
+Expected RED result: exit 1; **1 failed, 4 passed**. The new model, latency, and retrying assertions passed immediately; the remote-thumbnail assertion failed because `referrerpolicy="no-referrer"` was absent.
+
+## GREEN evidence
+
+### Focused provider suite
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts
+```
+
+Exit 0: **1 file passed, 101/101 tests passed**.
+
+### Focused settings fallback suite
+
+```bash
+npx vitest run tests/unit/settings-feedback.test.tsx
+```
+
+Exit 0: **1 file passed, 15/15 tests passed**.
+
+### Focused result-card suite
+
+```bash
+npx vitest run tests/unit/provider-test-result.test.tsx
+```
+
+Exit 0: **1 file passed, 5/5 tests passed**.
+
+### Combined touched suites after refactor
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts tests/unit/settings-feedback.test.tsx tests/unit/provider-test-result.test.tsx
+```
+
+Exit 0: **3 files passed, 121/121 tests passed**.
+
+## Implementation summary
+
+- Centralized bounded credential reflection detection covers literal API key/Bearer text, safe percent decoding with malformed escapes tolerated, canonical Base64 key/Bearer forms, and decoded image byte scanning.
+- Kept Base64 work bounded by the existing 16 MiB response metadata cap and avoided arbitrary Base64-substring decoding.
+- Replaced magic-prefix-only image acceptance with bounded PNG/JPEG/WebP/GIF structural parsers that require complete image structures and extract verified byte dimensions.
+- Base64 previews now report actual dimensions; HTTP(S) URL previews omit dimensions and are not fetched.
+- Local malformed/network failures omit draft models and satisfy the shared failure contract without exposing posted credentials.
+- Added image model/latency and retrying accessible-name/disabled assertions.
+- Added `referrerPolicy="no-referrer"` to image thumbnails.
+
+## Final verification
+
+- Focused touched suites: `npx vitest run tests/unit/provider-test.test.ts tests/unit/settings-feedback.test.tsx tests/unit/provider-test-result.test.tsx` — exit 0, **3/3 files, 121/121 tests**.
+- Full suite: `npm test` — exit 0, **35/35 files, 325/325 tests**.
+- Typecheck: `npm run typecheck` — exit 0, no diagnostics.
+- Lint: `npm run lint` — exit 0, no errors or warnings.
+- Production build: `npm run build` — exit 0; compile, TypeScript, page generation, and final optimization completed. The existing nested-worktree multiple-lockfile root warning remained non-fatal and no lockfile changed.
+- `git diff --check` — exit 0, no output.
+- Dependency/lockfile audit — no dependency or lockfile changes.
+- Sensitive logging/persistence audit — no logging additions and no settings write/persistence path added.
+
+## Exact changed-file list
+
+```text
+.superpowers/sdd/progress.md
+.superpowers/sdd/task-6-report.md
+src/app/settings/provider-settings-form.tsx
+src/app/settings/provider-test-result.tsx
+src/modules/settings/provider-test.ts
+tests/unit/provider-test-result.test.tsx
+tests/unit/provider-test.test.ts
+tests/unit/settings-feedback.test.tsx
+```
+
+## Independent final verification after handoff — 2026-07-16
+
+After receiving the implementation handoff, the final-review implementer independently inspected the data flows and reran every required gate from `/Users/hl/Documents/gzh-skill/.worktrees/ai-provider-test-feedback`:
+
+- `npx vitest run tests/unit/provider-test.test.ts tests/unit/settings-feedback.test.tsx tests/unit/provider-test-result.test.tsx` — exit 0; **3/3 files, 121/121 tests passed**.
+- `npm test` — exit 0; **35/35 files, 325/325 tests passed**.
+- `npm run typecheck` — exit 0; `tsc --noEmit` emitted no diagnostics.
+- `npm run lint` — exit 0; ESLint emitted no warnings or errors.
+- `npm run build` — exit 0; compilation, TypeScript, page-data collection, **12/12 static pages**, and final optimization completed. The existing nested-worktree multiple-lockfile workspace-root warning remained non-fatal.
+- `git diff --check` — exit 0 with no output.
+- Dependency/lockfile diff — empty.
+- Added-line logging/persistence scan — no console/logger/persistence additions; the provider-test route still only reads a stored secret with `service.getSecret` and adds no settings write path.
+
+The RED evidence and changed-file list recorded in the preceding final-review section remain exact and unchanged.
