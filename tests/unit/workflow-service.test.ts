@@ -302,6 +302,79 @@ describe("workflow service", () => {
     }
   });
 
+  it("lists created templates and runs", async () => {
+    const { database, cleanup } = createTestDatabase();
+    try {
+      const service = createWorkflowService(database);
+      const firstTemplate = await service.createTemplate({ name: "早报流程" });
+      const secondTemplate = await service.createTemplate({ name: "周报流程" });
+      const firstRun = await service.createRun({
+        templateId: firstTemplate.id,
+        title: "AI 早报",
+      });
+      const secondRun = await service.createRun({
+        templateId: secondTemplate.id,
+        title: "产品周报",
+      });
+
+      const { templates, runs } = await service.list();
+
+      expect(templates.map((template) => template.id)).toEqual([
+        firstTemplate.id,
+        secondTemplate.id,
+      ]);
+      expect(templates.map((template) => template.name)).toEqual(["早报流程", "周报流程"]);
+      expect(runs.map((run) => run.id)).toEqual([firstRun.id, secondRun.id]);
+      expect(runs.map((run) => run.title)).toEqual(["AI 早报", "产品周报"]);
+      expect(runs.map((run) => run.templateName)).toEqual(["早报流程", "周报流程"]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("persists scheduledPublishAt as null when omitted or explicit null", async () => {
+    const { database, cleanup } = createTestDatabase();
+    try {
+      const service = createWorkflowService(database);
+      const template = await service.createTemplate({ name: "定时发布流程" });
+
+      const omitted = await service.createRun({
+        templateId: template.id,
+        title: "未设置定时发布",
+      });
+      const explicitNull = await service.createRun({
+        templateId: template.id,
+        title: "清空定时发布",
+        scheduledPublishAt: null,
+      });
+
+      expect(omitted.scheduledPublishAt).toBeNull();
+      expect(explicitNull.scheduledPublishAt).toBeNull();
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("persists numeric scheduledPublishAt as a matching Date", async () => {
+    const { database, cleanup } = createTestDatabase();
+    try {
+      const service = createWorkflowService(database);
+      const template = await service.createTemplate({ name: "定时发布流程" });
+      const scheduledPublishAt = Date.UTC(2026, 6, 16, 9, 30, 0);
+
+      const run = await service.createRun({
+        templateId: template.id,
+        title: "设置定时发布",
+        scheduledPublishAt,
+      });
+
+      expect(run.scheduledPublishAt).toBeInstanceOf(Date);
+      expect(run.scheduledPublishAt?.getTime()).toBe(scheduledPublishAt);
+    } finally {
+      cleanup();
+    }
+  });
+
   it("starts and completes steps through review and publish states", async () => {
     const { database, cleanup } = createTestDatabase();
     try {
@@ -355,6 +428,57 @@ describe("workflow service", () => {
       run = await service.transitionRun(run.id, { action: "resume" });
       expect(run.status).toBe("running");
       expect(run.steps[0]!.status).toBe("running");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("rejects illegal non-terminal step transitions", async () => {
+    const { database, cleanup } = createTestDatabase();
+    try {
+      const service = createWorkflowService(database);
+      const template = await service.createTemplate({ name: "非法流转测试" });
+      let runningRun = await service.createRun({
+        templateId: template.id,
+        title: "已经启动的文章",
+      });
+      const draftRun = await service.createRun({
+        templateId: template.id,
+        title: "尚未启动的文章",
+      });
+
+      runningRun = await service.transitionRun(runningRun.id, { action: "start" });
+
+      await expect(
+        service.transitionRun(runningRun.id, { action: "start" }),
+      ).rejects.toThrow("Current step is not pending");
+      await expect(
+        service.transitionRun(draftRun.id, { action: "block" }),
+      ).rejects.toThrow("Current step is not running");
+      await expect(
+        service.transitionRun(runningRun.id, { action: "resume" }),
+      ).rejects.toThrow("Current step is not blocked");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("rejects transitions on a published run", async () => {
+    const { database, cleanup } = createTestDatabase();
+    try {
+      const service = createWorkflowService(database);
+      const template = await service.createTemplate({ name: "已发布终态测试" });
+      let run = await service.createRun({ templateId: template.id, title: "终态文章" });
+
+      run = await service.transitionRun(run.id, { action: "start" });
+      for (const _step of defaultWorkflowSteps) {
+        run = await service.transitionRun(run.id, { action: "complete_current_step" });
+      }
+
+      expect(run.status).toBe("published");
+      await expect(
+        service.transitionRun(run.id, { action: "start" }),
+      ).rejects.toThrow("Workflow run is terminal");
     } finally {
       cleanup();
     }
