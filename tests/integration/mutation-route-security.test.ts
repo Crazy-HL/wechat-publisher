@@ -48,6 +48,9 @@ const jsonBodyByRoute = {
     defaultTheme: "warm",
     defaultColor: "#c85f36",
   },
+  workflowTemplateCreate: { name: "日更流程" },
+  workflowRunCreate: { templateId: "template-id", title: "测试文章" },
+  workflowTransition: { action: "start" },
 } as const;
 
 type JsonRouteName = keyof typeof jsonBodyByRoute;
@@ -61,16 +64,29 @@ type Route = {
 const routes: Route[] = [];
 
 beforeAll(async () => {
-  const [bootstrap, login, changePassword, logout, providers, providerTest, brand] =
-    await Promise.all([
-      import("@/app/api/auth/bootstrap/route"),
-      import("@/app/api/auth/login/route"),
-      import("@/app/api/auth/change-password/route"),
-      import("@/app/api/auth/logout/route"),
-      import("@/app/api/settings/providers/route"),
-      import("@/app/api/settings/providers/test/route"),
-      import("@/app/api/settings/brand/route"),
-    ]);
+  const [
+    bootstrap,
+    login,
+    changePassword,
+    logout,
+    providers,
+    providerTest,
+    brand,
+    workflowTemplates,
+    workflowRuns,
+    workflowTransition,
+  ] = await Promise.all([
+    import("@/app/api/auth/bootstrap/route"),
+    import("@/app/api/auth/login/route"),
+    import("@/app/api/auth/change-password/route"),
+    import("@/app/api/auth/logout/route"),
+    import("@/app/api/settings/providers/route"),
+    import("@/app/api/settings/providers/test/route"),
+    import("@/app/api/settings/brand/route"),
+    import("@/app/api/workflows/templates/route"),
+    import("@/app/api/workflows/runs/route"),
+    import("@/app/api/workflows/runs/[id]/transition/route"),
+  ]);
 
   routes.push(
     {
@@ -114,6 +130,27 @@ beforeAll(async () => {
       body: jsonBodyByRoute.brandSave,
       invoke: brand.PUT,
     },
+    {
+      name: "workflowTemplateCreate",
+      path: "/api/workflows/templates",
+      body: jsonBodyByRoute.workflowTemplateCreate,
+      invoke: workflowTemplates.POST,
+    },
+    {
+      name: "workflowRunCreate",
+      path: "/api/workflows/runs",
+      body: jsonBodyByRoute.workflowRunCreate,
+      invoke: workflowRuns.POST,
+    },
+    {
+      name: "workflowTransition",
+      path: "/api/workflows/runs/run-id/transition",
+      body: jsonBodyByRoute.workflowTransition,
+      invoke: (request) =>
+        workflowTransition.POST(request, {
+          params: Promise.resolve({ id: "run-id" }),
+        }),
+    },
   );
 });
 
@@ -145,6 +182,9 @@ describe("Phase 1 mutation route security", () => {
     "providerSave",
     "providerTest",
     "brandSave",
+    "workflowTemplateCreate",
+    "workflowRunCreate",
+    "workflowTransition",
   ] as const)("rejects a foreign Origin before the %s mutation", async (name) => {
     const route = routes.find((candidate) => candidate.name === name)!;
     const response = await route.invoke(
@@ -161,6 +201,9 @@ describe("Phase 1 mutation route security", () => {
     "providerSave",
     "providerTest",
     "brandSave",
+    "workflowTemplateCreate",
+    "workflowRunCreate",
+    "workflowTransition",
   ] as const)("requires application/json on the %s mutation", async (name) => {
     const route = routes.find((candidate) => candidate.name === name)!;
     const response = await route.invoke(
