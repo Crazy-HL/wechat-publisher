@@ -35,6 +35,9 @@ describe("workflow routes", () => {
     try {
       const listRoute = await import("@/app/api/workflows/route");
       const templatesRoute = await import("@/app/api/workflows/templates/route");
+      const templateUpdateRoute = await import(
+        "@/app/api/workflows/templates/[id]/route"
+      );
       const runsRoute = await import("@/app/api/workflows/runs/route");
       const transitionRoute = await import(
         "@/app/api/workflows/runs/[id]/transition/route"
@@ -51,6 +54,22 @@ describe("workflow routes", () => {
       const { template } = (await templateResponse.json()) as {
         template: { id: string };
       };
+
+      const updateResponse = await templateUpdateRoute.PUT(
+        jsonRequest(`/api/workflows/templates/${template.id}`, "PUT", {
+          name: "公众号周更",
+        }),
+        { params: Promise.resolve({ id: template.id }) },
+      );
+      expect(updateResponse.status).toBe(200);
+      const updatePayload = (await updateResponse.json()) as {
+        template?: { id: string; name: string };
+      };
+      expect(Object.keys(updatePayload)).toEqual(["template"]);
+      expect(updatePayload.template).toMatchObject({
+        id: template.id,
+        name: "公众号周更",
+      });
 
       const runResponse = await runsRoute.POST(
         jsonRequest("/api/workflows/runs", "POST", {
@@ -81,10 +100,14 @@ describe("workflow routes", () => {
       const listResponse = await listRoute.GET();
       expect(listResponse.status).toBe(200);
       const listed = (await listResponse.json()) as {
-        templates: unknown[];
+        templates: Array<{ id: string; name: string }>;
         runs: Array<{ steps: unknown[] }>;
       };
       expect(listed.templates).toHaveLength(1);
+      expect(listed.templates[0]).toMatchObject({
+        id: template.id,
+        name: "公众号周更",
+      });
       expect(listed.runs).toHaveLength(1);
       expect(listed.runs[0]!.steps).toHaveLength(5);
     } finally {

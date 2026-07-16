@@ -49,6 +49,7 @@ const jsonBodyByRoute = {
     defaultColor: "#c85f36",
   },
   workflowTemplateCreate: { name: "日更流程" },
+  workflowTemplateUpdate: { name: "更新流程" },
   workflowRunCreate: { templateId: "template-id", title: "测试文章" },
   workflowTransition: { action: "start" },
 } as const;
@@ -73,6 +74,7 @@ beforeAll(async () => {
     providerTest,
     brand,
     workflowTemplates,
+    workflowTemplateUpdate,
     workflowRuns,
     workflowTransition,
   ] = await Promise.all([
@@ -84,6 +86,7 @@ beforeAll(async () => {
     import("@/app/api/settings/providers/test/route"),
     import("@/app/api/settings/brand/route"),
     import("@/app/api/workflows/templates/route"),
+    import("@/app/api/workflows/templates/[id]/route"),
     import("@/app/api/workflows/runs/route"),
     import("@/app/api/workflows/runs/[id]/transition/route"),
   ]);
@@ -137,6 +140,15 @@ beforeAll(async () => {
       invoke: workflowTemplates.POST,
     },
     {
+      name: "workflowTemplateUpdate",
+      path: "/api/workflows/templates/template-id",
+      body: jsonBodyByRoute.workflowTemplateUpdate,
+      invoke: (request) =>
+        workflowTemplateUpdate.PUT(request, {
+          params: Promise.resolve({ id: "template-id" }),
+        }),
+    },
+    {
       name: "workflowRunCreate",
       path: "/api/workflows/runs",
       body: jsonBodyByRoute.workflowRunCreate,
@@ -161,7 +173,9 @@ function mutationRequest(
 ) {
   return new Request(`http://127.0.0.1:3000${route.path}`, {
     method:
-      route.name === "providerSave" || route.name === "brandSave"
+      route.name === "providerSave" ||
+      route.name === "brandSave" ||
+      route.name === "workflowTemplateUpdate"
         ? "PUT"
         : "POST",
     headers: {
@@ -183,6 +197,7 @@ describe("Phase 1 mutation route security", () => {
     "providerTest",
     "brandSave",
     "workflowTemplateCreate",
+    "workflowTemplateUpdate",
     "workflowRunCreate",
     "workflowTransition",
   ] as const)("rejects a foreign Origin before the %s mutation", async (name) => {
@@ -202,6 +217,7 @@ describe("Phase 1 mutation route security", () => {
     "providerTest",
     "brandSave",
     "workflowTemplateCreate",
+    "workflowTemplateUpdate",
     "workflowRunCreate",
     "workflowTransition",
   ] as const)("requires application/json on the %s mutation", async (name) => {
