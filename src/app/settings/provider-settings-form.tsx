@@ -1,6 +1,13 @@
 "use client";
 
-import { useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { ProviderTestResultCard } from "./provider-test-result";
+import {
+  parseProviderTestResult,
+  type ProviderTestFailure,
+  type ProviderTestKind,
+  type ProviderTestResult,
+} from "@/modules/settings/provider-test-contract";
 
 type TextDraft = {
   baseUrl: string;
@@ -73,12 +80,42 @@ function apiKeyPlaceholder(configured: boolean): string {
   return configured ? "已安全保存；留空则保留" : "输入 API Key";
 }
 
+function localTestFailure(
+  kind: ProviderTestKind,
+  model: string,
+  code: "NETWORK_ERROR" | "INVALID_RESPONSE",
+): ProviderTestFailure {
+  return {
+    ok: false,
+    kind,
+    ...(model.trim() ? { model: model.trim() } : {}),
+    code,
+    message:
+      code === "NETWORK_ERROR"
+        ? "无法连接模型测试接口。"
+        : "无法读取模型测试结果。",
+    suggestion:
+      code === "NETWORK_ERROR"
+        ? "确认应用正在运行并检查本机网络后重试。"
+        : "重新测试；持续失败时检查服务端脱敏日志。",
+  };
+}
+
 export function ProviderSettingsForm() {
   const [text, setText] = useState(initialText);
   const [image, setImage] = useState(initialImage);
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busy, setBusy] = useState<
+    Record<ProviderTestKind, "save" | "test" | null>
+  >({ text: null, image: null });
+  const busyRef = useRef<Record<ProviderTestKind, "save" | "test" | null>>({
+    text: null,
+    image: null,
+  });
   const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const [testResults, setTestResults] = useState<
+    Record<ProviderTestKind, ProviderTestResult | null>
+  >({ text: null, image: null });
 
   useEffect(() => {
     let active = true;
@@ -118,9 +155,30 @@ export function ProviderSettingsForm() {
     };
   }, []);
 
-  async function submit(kind: "text" | "image", action: "save" | "test") {
-    setBusy(`${kind}-${action}`);
+  function updateText(update: (current: TextDraft) => TextDraft) {
+    setText(update);
+    setTestResults((current) =>
+      current.text === null ? current : { ...current, text: null },
+    );
+  }
+
+  function updateImage(update: (current: ImageDraft) => ImageDraft) {
+    setImage(update);
+    setTestResults((current) =>
+      current.image === null ? current : { ...current, image: null },
+    );
+  }
+
+  async function submit(kind: ProviderTestKind, action: "save" | "test") {
+    if (busyRef.current[kind] !== null) {
+      return;
+    }
+    busyRef.current[kind] = action;
+    setBusy((current) => ({ ...current, [kind]: action }));
     setFeedback(null);
+    if (action === "test") {
+      setTestResults((current) => ({ ...current, [kind]: null }));
+    }
     const draft = kind === "text" ? text : image;
     const payload = {
       kind,
@@ -142,41 +200,56 @@ export function ProviderSettingsForm() {
           body: JSON.stringify(payload),
         },
       );
-      const result = (await response.json()) as { ok?: boolean };
-      if (!response.ok || (action === "test" && result.ok !== true)) {
-        throw new Error("Provider request failed");
+      const body = await response.json().catch(() => null);
+
+      if (action === "test") {
+        const result = parseProviderTestResult(body);
+        if (!result || result.kind !== kind) {
+          setTestResults((current) => ({
+            ...current,
+            [kind]: localTestFailure(kind, draft.model, "INVALID_RESPONSE"),
+          }));
+          return;
+        }
+        setTestResults((current) => ({ ...current, [kind]: result }));
+        return;
       }
 
-      if (action === "save") {
-        if (kind === "text") {
-          setText((current) => ({
-            ...current,
-            apiKey: "",
-            hasApiKey: true,
-          }));
-        } else {
-          setImage((current) => ({
-            ...current,
-            apiKey: "",
-            hasApiKey: true,
-          }));
-        }
+      if (!response.ok) {
+        throw new Error("Provider save failed");
+      }
+      if (kind === "text") {
+        setText((current) => ({
+          ...current,
+          apiKey: "",
+          hasApiKey: true,
+        }));
+      } else {
+        setImage((current) => ({
+          ...current,
+          apiKey: "",
+          hasApiKey: true,
+        }));
       }
       setFeedback({
         kind: "success",
-        message: `${kind === "text" ? "文本" : "图片"}模型${
-          action === "save" ? "设置已保存" : "连接成功"
-        }。`,
+        message: `${kind === "text" ? "文本" : "图片"}模型设置已保存。`,
       });
     } catch {
-      setFeedback({
-        kind: "error",
-        message: `${kind === "text" ? "文本" : "图片"}模型${
-          action === "save" ? "保存失败" : "连接失败"
-        }，请检查设置后重试。`,
-      });
+      if (action === "test") {
+        setTestResults((current) => ({
+          ...current,
+          [kind]: localTestFailure(kind, draft.model, "NETWORK_ERROR"),
+        }));
+      } else {
+        setFeedback({
+          kind: "error",
+          message: `${kind === "text" ? "文本" : "图片"}模型保存失败，请检查设置后重试。`,
+        });
+      }
     } finally {
-      setBusy(null);
+      busyRef.current[kind] = null;
+      setBusy((current) => ({ ...current, [kind]: null }));
     }
   }
 
@@ -190,7 +263,11 @@ export function ProviderSettingsForm() {
         文本与图片模型相互独立。API Key 仅加密保存在本机，不会回填到浏览器。
       </p>
 
-      <fieldset disabled={loading || busy !== null} style={{ border: 0, padding: 0 }}>
+      <div>
+        <fieldset
+          disabled={loading || busy.text !== null}
+          style={{ border: 0, padding: 0 }}
+        >
         <section style={{ marginTop: 24 }} aria-labelledby="text-provider-title">
           <h3 id="text-provider-title">文本模型</h3>
           <div style={gridStyle}>
@@ -202,7 +279,7 @@ export function ProviderSettingsForm() {
                 required
                 value={text.baseUrl}
                 onChange={(event) =>
-                  setText((current) => ({
+                  updateText((current) => ({
                     ...current,
                     baseUrl: event.target.value,
                   }))
@@ -216,7 +293,7 @@ export function ProviderSettingsForm() {
                 required
                 value={text.model}
                 onChange={(event) =>
-                  setText((current) => ({
+                  updateText((current) => ({
                     ...current,
                     model: event.target.value,
                   }))
@@ -232,7 +309,7 @@ export function ProviderSettingsForm() {
                 placeholder={apiKeyPlaceholder(text.hasApiKey)}
                 value={text.apiKey}
                 onChange={(event) =>
-                  setText((current) => ({
+                  updateText((current) => ({
                     ...current,
                     apiKey: event.target.value,
                   }))
@@ -249,7 +326,7 @@ export function ProviderSettingsForm() {
                 step="0.1"
                 value={text.temperature}
                 onChange={(event) =>
-                  setText((current) => ({
+                  updateText((current) => ({
                     ...current,
                     temperature: Number(event.target.value),
                   }))
@@ -264,7 +341,7 @@ export function ProviderSettingsForm() {
                 min="1"
                 value={text.maxOutputTokens}
                 onChange={(event) =>
-                  setText((current) => ({
+                  updateText((current) => ({
                     ...current,
                     maxOutputTokens: Number(event.target.value),
                   }))
@@ -280,7 +357,7 @@ export function ProviderSettingsForm() {
                 max="120000"
                 value={text.timeoutMs}
                 onChange={(event) =>
-                  setText((current) => ({
+                  updateText((current) => ({
                     ...current,
                     timeoutMs: Number(event.target.value),
                   }))
@@ -293,11 +370,23 @@ export function ProviderSettingsForm() {
               保存文本模型
             </button>
             <button type="button" onClick={() => submit("text", "test")}>
-              测试文本模型
+              {busy.text === "test" ? "正在测试文本模型…" : "测试文本模型"}
             </button>
           </div>
+          {testResults.text ? (
+            <ProviderTestResultCard
+              result={testResults.text}
+              retrying={busy.text === "test"}
+              onRetry={() => submit("text", "test")}
+            />
+          ) : null}
         </section>
+        </fieldset>
 
+        <fieldset
+          disabled={loading || busy.image !== null}
+          style={{ border: 0, padding: 0 }}
+        >
         <section style={{ marginTop: 32 }} aria-labelledby="image-provider-title">
           <h3 id="image-provider-title">图片模型</h3>
           <div style={gridStyle}>
@@ -309,7 +398,7 @@ export function ProviderSettingsForm() {
                 required
                 value={image.baseUrl}
                 onChange={(event) =>
-                  setImage((current) => ({
+                  updateImage((current) => ({
                     ...current,
                     baseUrl: event.target.value,
                   }))
@@ -323,7 +412,7 @@ export function ProviderSettingsForm() {
                 required
                 value={image.model}
                 onChange={(event) =>
-                  setImage((current) => ({
+                  updateImage((current) => ({
                     ...current,
                     model: event.target.value,
                   }))
@@ -339,7 +428,7 @@ export function ProviderSettingsForm() {
                 placeholder={apiKeyPlaceholder(image.hasApiKey)}
                 value={image.apiKey}
                 onChange={(event) =>
-                  setImage((current) => ({
+                  updateImage((current) => ({
                     ...current,
                     apiKey: event.target.value,
                   }))
@@ -352,7 +441,7 @@ export function ProviderSettingsForm() {
                 style={fieldStyle}
                 value={image.size}
                 onChange={(event) =>
-                  setImage((current) => ({
+                  updateImage((current) => ({
                     ...current,
                     size: event.target.value,
                   }))
@@ -365,7 +454,7 @@ export function ProviderSettingsForm() {
                 style={fieldStyle}
                 value={image.quality}
                 onChange={(event) =>
-                  setImage((current) => ({
+                  updateImage((current) => ({
                     ...current,
                     quality: event.target.value,
                   }))
@@ -381,7 +470,7 @@ export function ProviderSettingsForm() {
                 max="180000"
                 value={image.timeoutMs}
                 onChange={(event) =>
-                  setImage((current) => ({
+                  updateImage((current) => ({
                     ...current,
                     timeoutMs: Number(event.target.value),
                   }))
@@ -394,11 +483,19 @@ export function ProviderSettingsForm() {
               保存图片模型
             </button>
             <button type="button" onClick={() => submit("image", "test")}>
-              测试图片模型
+              {busy.image === "test" ? "正在测试图片模型…" : "测试图片模型"}
             </button>
           </div>
+          {testResults.image ? (
+            <ProviderTestResultCard
+              result={testResults.image}
+              retrying={busy.image === "test"}
+              onRetry={() => submit("image", "test")}
+            />
+          ) : null}
         </section>
-      </fieldset>
+        </fieldset>
+      </div>
 
       {feedback ? (
         <p role={feedback.kind === "error" ? "alert" : "status"}>

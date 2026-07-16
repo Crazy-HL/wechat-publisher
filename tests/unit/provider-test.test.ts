@@ -1202,7 +1202,13 @@ describe("ProviderSettingsForm", () => {
         }),
       )
       .mockResolvedValueOnce(
-        jsonResponse({ ok: true, model: "saved-text-model" }),
+        jsonResponse({
+          ok: true,
+          kind: "text",
+          model: "saved-text-model",
+          latencyMs: 50,
+          preview: { text: "连接成功", truncated: false },
+        }),
       );
     vi.stubGlobal("fetch", fetchMock);
 
@@ -1238,9 +1244,11 @@ describe("ProviderSettingsForm", () => {
       },
     });
     await waitFor(() => {
-      expect(screen.getByRole("status")).toHaveTextContent(
-        "文本模型连接成功",
-      );
+      const status = screen.getByRole("status");
+      expect(status).toHaveTextContent("文本模型连接成功");
+      expect(status).toHaveTextContent("saved-text-model");
+      expect(status).toHaveTextContent("50 毫秒");
+      expect(status).toHaveTextContent("连接成功");
     });
 
     vi.unstubAllGlobals();
