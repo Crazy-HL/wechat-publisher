@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createTestDatabase } from "../helpers/database";
 import { createWorkflowRepository } from "@/modules/workflows/repository";
 import { createWorkflowService } from "@/modules/workflows/service";
@@ -249,9 +249,7 @@ describe("workflow repository", () => {
       cleanup();
     }
   });
-
 });
-
 
 describe("workflow service", () => {
   it("creates templates with default steps and parsed defaults", async () => {
@@ -302,16 +300,21 @@ describe("workflow service", () => {
     }
   });
 
-  it("lists created templates and runs", async () => {
+  it("lists created templates and runs in repository order", async () => {
     const { database, cleanup } = createTestDatabase();
+    vi.useFakeTimers();
     try {
       const service = createWorkflowService(database);
+      vi.setSystemTime(new Date("2026-07-16T00:00:00.000Z"));
       const firstTemplate = await service.createTemplate({ name: "早报流程" });
+      vi.setSystemTime(new Date("2026-07-16T00:00:01.000Z"));
       const secondTemplate = await service.createTemplate({ name: "周报流程" });
+      vi.setSystemTime(new Date("2026-07-16T00:00:02.000Z"));
       const firstRun = await service.createRun({
         templateId: firstTemplate.id,
         title: "AI 早报",
       });
+      vi.setSystemTime(new Date("2026-07-16T00:00:03.000Z"));
       const secondRun = await service.createRun({
         templateId: secondTemplate.id,
         title: "产品周报",
@@ -324,10 +327,11 @@ describe("workflow service", () => {
         secondTemplate.id,
       ]);
       expect(templates.map((template) => template.name)).toEqual(["早报流程", "周报流程"]);
-      expect(runs.map((run) => run.id)).toEqual([firstRun.id, secondRun.id]);
-      expect(runs.map((run) => run.title)).toEqual(["AI 早报", "产品周报"]);
-      expect(runs.map((run) => run.templateName)).toEqual(["早报流程", "周报流程"]);
+      expect(runs.map((run) => run.id)).toEqual([secondRun.id, firstRun.id]);
+      expect(runs.map((run) => run.title)).toEqual(["产品周报", "AI 早报"]);
+      expect(runs.map((run) => run.templateName)).toEqual(["周报流程", "早报流程"]);
     } finally {
+      vi.useRealTimers();
       cleanup();
     }
   });
