@@ -6,6 +6,9 @@ import {
 
 const pngDataUrl =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nK0AAAAASUVORK5CYII=";
+const jpegDataUrl = "data:image/jpeg;base64,/9j/2Q==";
+const webpDataUrl = "data:image/webp;base64,UklGRgAAAABXRUJQ";
+const gifDataUrl = "data:image/gif;base64,R0lGODlh";
 
 describe("provider test result contract", () => {
   it("accepts text, image, and failure results", () => {
@@ -45,6 +48,59 @@ describe("provider test result contract", () => {
         latencyMs: 42,
       }),
     ).toMatchObject({ ok: false, code: "HTTP_401" });
+  });
+
+  it.each([
+    "http://example.test/image.png",
+    "https://example.test/image.png",
+  ])("accepts an HTTP(S) image URL: %s", (src) => {
+    expect(
+      parseProviderTestResult({
+        ok: true,
+        kind: "image",
+        model: "model",
+        latencyMs: 1,
+        preview: { source: "url", src },
+      }),
+    ).toMatchObject({
+      ok: true,
+      kind: "image",
+      preview: { source: "url", src },
+    });
+  });
+
+  it.each([pngDataUrl, jpegDataUrl, webpDataUrl, gifDataUrl])(
+    "accepts an image data URL with a matching signature",
+    (src) => {
+      expect(
+        parseProviderTestResult({
+          ok: true,
+          kind: "image",
+          model: "model",
+          latencyMs: 1,
+          preview: { source: "data-url", src },
+        }),
+      ).toMatchObject({ ok: true, kind: "image" });
+    },
+  );
+
+  it("counts the text preview limit by Unicode code point", () => {
+    const boundaryText = `${"😀".repeat(199)}…`;
+    const boundaryResult = {
+      ok: true as const,
+      kind: "text" as const,
+      model: "model",
+      latencyMs: 1,
+      preview: { text: boundaryText, truncated: true },
+    };
+
+    expect(parseProviderTestResult(boundaryResult)).toEqual(boundaryResult);
+    expect(
+      parseProviderTestResult({
+        ...boundaryResult,
+        preview: { text: `${"😀".repeat(200)}…`, truncated: true },
+      }),
+    ).toBeNull();
   });
 
   it.each([
@@ -89,6 +145,52 @@ describe("provider test result contract", () => {
         model: "model",
         latencyMs: 1,
         preview: { source: "data-url", src: "data:text/html;base64,PGgxPng8L2gxPg==" },
+      },
+    },
+    {
+      label: "image URL fragment",
+      value: {
+        ok: true,
+        kind: "image",
+        model: "model",
+        latencyMs: 1,
+        preview: {
+          source: "url",
+          src: "https://example.test/image.png#fragment",
+        },
+      },
+    },
+    {
+      label: "malformed Base64 image data",
+      value: {
+        ok: true,
+        kind: "image",
+        model: "model",
+        latencyMs: 1,
+        preview: {
+          source: "data-url",
+          src: "data:image/png;base64,iVBORw0KGgoAA",
+        },
+      },
+    },
+    {
+      label: "MIME-spoofed image data",
+      value: {
+        ok: true,
+        kind: "image",
+        model: "model",
+        latencyMs: 1,
+        preview: { source: "data-url", src: "data:image/png;base64,/9j/2Q==" },
+      },
+    },
+    {
+      label: "image data without a valid signature",
+      value: {
+        ok: true,
+        kind: "image",
+        model: "model",
+        latencyMs: 1,
+        preview: { source: "data-url", src: "data:image/png;base64,SGVsbG8=" },
       },
     },
     {

@@ -38,14 +38,91 @@ const safeHttpImageUrlSchema = z.string().min(1).superRefine((value, context) =>
   }
 });
 
+type ImageFormat = "png" | "jpeg" | "webp" | "gif";
+
 const maxImageDataUrlLength = 16 * 1024 * 1024 + 64;
+const imageDataUrlPattern =
+  /^data:image\/(png|jpeg|webp|gif);base64,(.*)$/;
+const strictBase64Pattern =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function decodeStrictBase64(value: string): string | null {
+  if (!value || !strictBase64Pattern.test(value)) {
+    return null;
+  }
+
+  try {
+    const decoded = atob(value);
+    return btoa(decoded) === value ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasByteSignature(value: string, signature: readonly number[]): boolean {
+  return (
+    value.length >= signature.length &&
+    signature.every((byte, index) => value.charCodeAt(index) === byte)
+  );
+}
+
+function detectImageFormat(value: string): ImageFormat | null {
+  if (hasByteSignature(value, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) {
+    return "png";
+  }
+  if (hasByteSignature(value, [0xff, 0xd8, 0xff])) {
+    return "jpeg";
+  }
+  if (value.startsWith("GIF87a") || value.startsWith("GIF89a")) {
+    return "gif";
+  }
+  if (value.startsWith("RIFF") && value.slice(8, 12) === "WEBP") {
+    return "webp";
+  }
+  return null;
+}
+
 const imageDataUrlSchema = z
   .string()
   .max(maxImageDataUrlLength)
-  .regex(
-    /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/,
-    "Invalid image data URL",
-  );
+  .superRefine((value, context) => {
+    if (value.length > maxImageDataUrlLength) {
+      return;
+    }
+
+    const match = imageDataUrlPattern.exec(value);
+    if (!match) {
+      context.addIssue({ code: "custom", message: "Invalid image data URL" });
+      return;
+    }
+
+    const declaredFormat = match[1] as ImageFormat;
+    const decoded = decodeStrictBase64(match[2] ?? "");
+    if (decoded === null) {
+      context.addIssue({ code: "custom", message: "Invalid image Base64" });
+      return;
+    }
+
+    const detectedFormat = detectImageFormat(decoded);
+    if (detectedFormat === null) {
+      context.addIssue({ code: "custom", message: "Invalid image signature" });
+      return;
+    }
+    if (detectedFormat !== declaredFormat) {
+      context.addIssue({ code: "custom", message: "Image MIME type mismatch" });
+    }
+  });
+
+function hasAtMostCodePoints(value: string, maximum: number): boolean {
+  let count = 0;
+  for (const _codePoint of value) {
+    count += 1;
+    if (count > maximum) {
+      return false;
+    }
+  }
+  return true;
+}
 
 const latencySchema = z.number().finite().int().nonnegative();
 const modelSchema = z.string().trim().min(1).max(512);
@@ -57,7 +134,12 @@ const textSuccessSchema = z.object({
   model: modelSchema,
   latencyMs: latencySchema,
   preview: z.object({
-    text: z.string().min(1).max(200),
+    text: z
+      .string()
+      .min(1)
+      .refine((value) => hasAtMostCodePoints(value, 200), {
+        message: "Text preview must contain at most 200 Unicode code points",
+      }),
     truncated: z.boolean(),
   }),
 });
