@@ -5,6 +5,10 @@ import {
   testTextProvider,
 } from "@/modules/settings/provider-test";
 
+const pngBase64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nK0AAAAASUVORK5CYII=";
+const nonCanonicalPngBase64 = `${pngBase64.slice(0, -2)}J=`;
+
 function jsonResponse(value: unknown, status = 200) {
   return new Response(JSON.stringify(value), {
     status,
@@ -12,8 +16,11 @@ function jsonResponse(value: unknown, status = 200) {
   });
 }
 
-function structuredTextResponse(content = '{"ok":true}') {
-  return jsonResponse({ choices: [{ message: { content } }] });
+function structuredTextResponse(
+  content = '{"message":"你好，微信公众号 AI 工作流连接成功。"}',
+  model = "actual-text-model",
+) {
+  return jsonResponse({ model, choices: [{ message: { content } }] });
 }
 
 function streamingResponse(
@@ -40,7 +47,11 @@ afterEach(() => {
 });
 
 describe("provider connection probes", () => {
-  it("tests a text provider with a minimal strict structured-output request", async () => {
+  it("tests a text provider with a minimal structured preview request", async () => {
+    const now = vi
+      .spyOn(Date, "now")
+      .mockReturnValueOnce(1_000)
+      .mockReturnValueOnce(1_125);
     const fetchImpl = vi.fn().mockResolvedValue(structuredTextResponse());
 
     await expect(
@@ -48,12 +59,21 @@ describe("provider connection probes", () => {
         {
           baseUrl: "https://example.test/v1/",
           apiKey: "key",
-          model: "model",
+          model: "configured-model",
           timeoutMs: 5000,
         },
         fetchImpl,
       ),
-    ).resolves.toEqual({ ok: true, model: "model" });
+    ).resolves.toEqual({
+      ok: true,
+      kind: "text",
+      model: "actual-text-model",
+      latencyMs: 125,
+      preview: {
+        text: "你好，微信公众号 AI 工作流连接成功。",
+        truncated: false,
+      },
+    });
 
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     const [url, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
@@ -64,13 +84,15 @@ describe("provider connection probes", () => {
         authorization: "Bearer key",
         "content-type": "application/json",
       },
+      redirect: "error",
     });
     expect(JSON.parse(String(init.body))).toEqual({
-      model: "model",
+      model: "configured-model",
       messages: [
         {
           role: "user",
-          content: 'Return exactly {"ok":true}.',
+          content:
+            '请返回 JSON：{"message":"一句简短的中文连接成功确认"}。不要输出其他内容。',
         },
       ],
       response_format: {
@@ -81,18 +103,44 @@ describe("provider connection probes", () => {
           schema: {
             type: "object",
             properties: {
-              ok: { type: "boolean", const: true },
+              message: { type: "string", minLength: 1, maxLength: 1000 },
             },
-            required: ["ok"],
+            required: ["message"],
             additionalProperties: false,
           },
         },
       },
       temperature: 0,
-      max_tokens: 8,
+      max_tokens: 128,
     });
     expect(init.signal).toBeInstanceOf(AbortSignal);
-    expect(init.redirect).toBe("error");
+    expect(now).toHaveBeenCalledTimes(2);
+  });
+
+  it("normalizes and truncates text previews to 200 Unicode characters", async () => {
+    vi.spyOn(Date, "now").mockReturnValueOnce(2_000).mockReturnValueOnce(2_010);
+    const message = `  ${"文".repeat(205)}\n`;
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(structuredTextResponse(JSON.stringify({ message })));
+
+    await expect(
+      testTextProvider(
+        {
+          baseUrl: "https://example.test/v1",
+          apiKey: "secret",
+          model: "text-model",
+          timeoutMs: 5000,
+        },
+        fetchImpl,
+      ),
+    ).resolves.toEqual({
+      ok: true,
+      kind: "text",
+      model: "actual-text-model",
+      latencyMs: 10,
+      preview: { text: `${"文".repeat(199)}…`, truncated: true },
+    });
   });
 
   it("preserves a configured provider base path when composing probe endpoints", async () => {
@@ -118,21 +166,26 @@ describe("provider connection probes", () => {
       jsonResponse({ data: [{ id: "text-model" }] }),
     );
 
-    await expect(
-      testTextProvider(
-        {
-          baseUrl: "https://example.test/v1",
-          apiKey: "top-secret",
-          model: "text-model",
-          timeoutMs: 5000,
-        },
-        fetchImpl,
-      ),
-    ).resolves.toEqual({
+    const result = await testTextProvider(
+      {
+        baseUrl: "https://example.test/v1",
+        apiKey: "top-secret",
+        model: "text-model",
+        timeoutMs: 5000,
+      },
+      fetchImpl,
+    );
+
+    expect(result).toEqual({
       ok: false,
+      kind: "text",
+      model: "text-model",
       code: "INVALID_RESPONSE",
-      message: "Text provider connection failed",
+      message: "供应商返回的数据格式不兼容。",
+      suggestion: "确认供应商使用兼容接口格式，或更换兼容端点。",
+      latencyMs: expect.any(Number),
     });
+    expect(JSON.stringify(result)).not.toContain("top-secret");
   });
 
   it.each([
@@ -154,7 +207,10 @@ describe("provider connection probes", () => {
       {
         choices: [
           {
-            message: { content: '{"ok":true}', refusal: "Unsupported request" },
+            message: {
+              content: '{"message":"连接成功"}',
+              refusal: "Unsupported request",
+            },
           },
         ],
       },
@@ -176,8 +232,12 @@ describe("provider connection probes", () => {
         ),
       ).resolves.toEqual({
         ok: false,
+        kind: "text",
+        model: "text-model",
         code: "INVALID_RESPONSE",
-        message: "Text provider connection failed",
+        message: "供应商返回的数据格式不兼容。",
+        suggestion: "确认供应商使用兼容接口格式，或更换兼容端点。",
+        latencyMs: expect.any(Number),
       });
     },
   );
@@ -186,10 +246,10 @@ describe("provider connection probes", () => {
     ["malformed JSON", "{"],
     ["null", "null"],
     ["array", "[]"],
-    ["missing ok", "{}"],
-    ["false ok", '{"ok":false}'],
-    ["non-boolean ok", '{"ok":"true"}'],
-    ["extra property", '{"ok":true,"extra":1}'],
+    ["missing message", "{}"],
+    ["non-string message", '{"message":true}'],
+    ["empty message", '{"message":""}'],
+    ["whitespace message", '{"message":"  \\n"}'],
   ])(
     "rejects an invalid structured response payload: %s",
     async (_label, content) => {
@@ -209,8 +269,12 @@ describe("provider connection probes", () => {
         ),
       ).resolves.toEqual({
         ok: false,
+        kind: "text",
+        model: "text-model",
         code: "INVALID_RESPONSE",
-        message: "Text provider connection failed",
+        message: "供应商返回的数据格式不兼容。",
+        suggestion: "确认供应商使用兼容接口格式，或更换兼容端点。",
+        latencyMs: expect.any(Number),
       });
     },
   );
@@ -222,7 +286,9 @@ describe("provider connection probes", () => {
   ])("accepts compatible JSON response content types: %s", async (contentType) => {
     const fetchImpl = vi.fn().mockResolvedValue(
       new Response(
-        JSON.stringify({ choices: [{ message: { content: '{"ok":true}' } }] }),
+        JSON.stringify({
+          choices: [{ message: { content: '{"message":"连接成功"}' } }],
+        }),
         { headers: { "content-type": contentType } },
       ),
     );
@@ -237,7 +303,13 @@ describe("provider connection probes", () => {
         },
         fetchImpl,
       ),
-    ).resolves.toEqual({ ok: true, model: "text-model" });
+    ).resolves.toMatchObject({
+      ok: true,
+      kind: "text",
+      model: "text-model",
+      latencyMs: expect.any(Number),
+      preview: { text: "连接成功", truncated: false },
+    });
   });
 
   it.each([undefined, "text/plain", "text/json", "application/octet-stream"])(
@@ -246,7 +318,9 @@ describe("provider connection probes", () => {
       const headers = contentType ? { "content-type": contentType } : undefined;
       const fetchImpl = vi.fn().mockResolvedValue(
         new Response(
-          JSON.stringify({ choices: [{ message: { content: '{"ok":true}' } }] }),
+          JSON.stringify({
+            choices: [{ message: { content: '{"message":"连接成功"}' } }],
+          }),
           { headers },
         ),
       );
@@ -263,8 +337,12 @@ describe("provider connection probes", () => {
         ),
       ).resolves.toEqual({
         ok: false,
+        kind: "text",
+        model: "text-model",
         code: "INVALID_RESPONSE",
-        message: "Text provider connection failed",
+        message: "供应商返回的数据格式不兼容。",
+        suggestion: "确认供应商使用兼容接口格式，或更换兼容端点。",
+        latencyMs: expect.any(Number),
       });
     },
   );
@@ -288,8 +366,12 @@ describe("provider connection probes", () => {
       ),
     ).resolves.toEqual({
       ok: false,
+      kind: "text",
+      model: "text-model",
       code: "INVALID_RESPONSE",
-      message: "Text provider connection failed",
+      message: "供应商返回的数据格式不兼容。",
+      suggestion: "确认供应商使用兼容接口格式，或更换兼容端点。",
+      latencyMs: expect.any(Number),
     });
   });
 
@@ -311,7 +393,14 @@ describe("provider connection probes", () => {
         },
         fetchImpl,
       ),
-    ).resolves.toMatchObject({ ok: false, code: "INVALID_RESPONSE" });
+    ).resolves.toMatchObject({
+      ok: false,
+      kind: "text",
+      model: "text-model",
+      code: "INVALID_RESPONSE",
+      suggestion: "确认供应商使用兼容接口格式，或更换兼容端点。",
+      latencyMs: expect.any(Number),
+    });
     expect(cancel).toHaveBeenCalledTimes(1);
   });
 
@@ -335,7 +424,14 @@ describe("provider connection probes", () => {
         },
         fetchImpl,
       ),
-    ).resolves.toMatchObject({ ok: false, code: "INVALID_RESPONSE" });
+    ).resolves.toMatchObject({
+      ok: false,
+      kind: "text",
+      model: "text-model",
+      code: "INVALID_RESPONSE",
+      suggestion: "确认供应商使用兼容接口格式，或更换兼容端点。",
+      latencyMs: expect.any(Number),
+    });
     expect(cancel).toHaveBeenCalledTimes(1);
   });
 
@@ -347,21 +443,29 @@ describe("provider connection probes", () => {
       },
     );
 
-    await expect(
-      testTextProvider(
-        {
-          baseUrl: "https://example.test/v1",
-          apiKey: "top-secret",
-          model: "text-model",
-          timeoutMs: 5000,
-        },
-        fetchImpl,
-      ),
-    ).resolves.toEqual({
+    const result = await testTextProvider(
+      {
+        baseUrl: "https://example.test/v1",
+        apiKey: "top-secret",
+        model: "text-model",
+        timeoutMs: 5000,
+      },
+      fetchImpl,
+    );
+
+    expect(result).toEqual({
       ok: false,
+      kind: "text",
+      model: "text-model",
       code: "NETWORK_ERROR",
-      message: "Text provider connection failed",
+      message: "应用无法连接供应商。",
+      suggestion: "检查网络、代理、DNS 和 Base URL。",
+      latencyMs: expect.any(Number),
     });
+    expect(JSON.stringify(result)).not.toContain("top-secret");
+    expect(JSON.stringify(result)).not.toContain(
+      "redirect blocked with secret response details",
+    );
   });
 
   it("does not delegate bounded parsing to Response.json", async () => {
@@ -381,42 +485,60 @@ describe("provider connection probes", () => {
         },
         fetchImpl,
       ),
-    ).resolves.toEqual({ ok: true, model: "text-model" });
+    ).resolves.toMatchObject({
+      ok: true,
+      kind: "text",
+      model: "actual-text-model",
+      latencyMs: expect.any(Number),
+      preview: {
+        text: "你好，微信公众号 AI 工作流连接成功。",
+        truncated: false,
+      },
+    });
     expect(jsonSpy).not.toHaveBeenCalled();
   });
 
   it.each([
-    { status: 302, failure: "redirect response" },
-    { status: 400, failure: "unsupported structured output" },
-    { status: 401, failure: "authentication failure" },
-    { status: 404, failure: "model failure" },
-    { status: 429, failure: "quota failure" },
-  ])(
-    "cancels an HTTP $status $failure body without reading it",
-    async ({ status }) => {
+    [400, "HTTP_400", "请求参数、模型名或能力配置不受支持。"],
+    [401, "HTTP_401", "API Key 无效、已过期或未被供应商识别。"],
+    [403, "HTTP_403", "API Key 有效，但没有当前接口或模型权限。"],
+    [404, "HTTP_404", "Base URL、接口路径或模型不存在。"],
+    [429, "HTTP_429", "请求过于频繁、额度不足或账号受限。"],
+    [500, "HTTP_500", "供应商发生内部错误。"],
+    [503, "HTTP_503", "服务暂不可用，或所选模型不支持当前能力。"],
+    [418, "PROVIDER_ERROR", "发生未分类的供应商错误。"],
+  ] as const)(
+    "maps HTTP %i to %s without reading the upstream body",
+    async (status, code, message) => {
       const { response, cancel } = streamingResponse(
-        [new TextEncoder().encode("provider error with secret details")],
+        [new TextEncoder().encode("upstream secret error body")],
         { "content-type": "text/plain" },
       );
       const fetchImpl = vi.fn().mockResolvedValue(
         new Response(response.body, { status, headers: response.headers }),
       );
 
-      await expect(
-        testTextProvider(
-          {
-            baseUrl: "https://example.test/v1",
-            apiKey: "top-secret",
-            model: "text-model",
-            timeoutMs: 5000,
-          },
-          fetchImpl,
-        ),
-      ).resolves.toEqual({
+      const result = await testTextProvider(
+        {
+          baseUrl: "https://example.test/v1",
+          apiKey: "top-secret",
+          model: "text-model",
+          timeoutMs: 5000,
+        },
+        fetchImpl,
+      );
+
+      expect(result).toMatchObject({
         ok: false,
-        code: `HTTP_${status}`,
-        message: "Text provider connection failed",
+        kind: "text",
+        model: "text-model",
+        code,
+        message,
+        latencyMs: expect.any(Number),
       });
+      expect(result).toHaveProperty("suggestion");
+      expect(JSON.stringify(result)).not.toContain("top-secret");
+      expect(JSON.stringify(result)).not.toContain("upstream secret error body");
       expect(cancel).toHaveBeenCalledTimes(1);
     },
   );
@@ -436,27 +558,70 @@ describe("provider connection probes", () => {
       timeoutMs: 5000,
     };
 
-    await expect(testTextProvider(settings, httpFetch)).resolves.toEqual({
+    const httpResult = await testTextProvider(settings, httpFetch);
+    const timeoutResult = await testTextProvider(settings, timeoutFetch);
+    const networkResult = await testTextProvider(settings, networkFetch);
+
+    expect(httpResult).toEqual({
       ok: false,
+      kind: "text",
+      model: "text-model",
       code: "HTTP_401",
-      message: "Text provider connection failed",
+      message: "API Key 无效、已过期或未被供应商识别。",
+      suggestion: "重新复制 API Key，并检查是否使用了正确的供应商地址。",
+      latencyMs: expect.any(Number),
     });
-    await expect(testTextProvider(settings, timeoutFetch)).resolves.toEqual({
+    expect(timeoutResult).toEqual({
       ok: false,
+      kind: "text",
+      model: "text-model",
       code: "TIMEOUT",
-      message: "Text provider connection failed",
+      message: "供应商未在超时时间内响应。",
+      suggestion: "检查网络、Base URL 和供应商状态后重试。",
+      latencyMs: expect.any(Number),
     });
-    await expect(testTextProvider(settings, networkFetch)).resolves.toEqual({
+    expect(networkResult).toEqual({
       ok: false,
+      kind: "text",
+      model: "text-model",
       code: "NETWORK_ERROR",
-      message: "Text provider connection failed",
+      message: "应用无法连接供应商。",
+      suggestion: "检查网络、代理、DNS 和 Base URL。",
+      latencyMs: expect.any(Number),
     });
+    for (const result of [httpResult, timeoutResult, networkResult]) {
+      expect(JSON.stringify(result)).not.toContain("top-secret");
+      expect(JSON.stringify(result)).not.toContain("leaked in");
+    }
   });
 
   it.each([
-    { data: [{ url: "https://cdn.example.test/test.png" }] },
-    { data: [{ b64_json: "aW1hZ2U=" }] },
-  ])("tests an image provider without fetching or persisting the returned image", async (payload) => {
+    {
+      payload: {
+        model: "actual-image-model",
+        data: [{ url: "https://cdn.example.test/test.png?signature=abc" }],
+      },
+      preview: {
+        source: "url",
+        src: "https://cdn.example.test/test.png?signature=abc",
+        width: 256,
+        height: 256,
+      },
+    },
+    {
+      payload: {
+        model: "actual-image-model",
+        data: [{ b64_json: pngBase64 }],
+      },
+      preview: {
+        source: "data-url",
+        src: `data:image/png;base64,${pngBase64}`,
+        width: 256,
+        height: 256,
+      },
+    },
+  ])("returns a safe image preview for $preview.source", async ({ payload, preview }) => {
+    vi.spyOn(Date, "now").mockReturnValueOnce(3_000).mockReturnValueOnce(3_800);
     const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(payload));
 
     await expect(
@@ -464,25 +629,86 @@ describe("provider connection probes", () => {
         {
           baseUrl: "https://images.example.test/v1/",
           apiKey: "image-key",
-          model: "image-model",
+          model: "configured-image-model",
           size: "256x256",
           quality: "standard",
           timeoutMs: 5000,
         },
         fetchImpl,
       ),
-    ).resolves.toEqual({ ok: true, model: "image-model" });
+    ).resolves.toEqual({
+      ok: true,
+      kind: "image",
+      model: "actual-image-model",
+      latencyMs: 800,
+      preview,
+    });
 
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("https://images.example.test/v1/images/generations");
-    expect(JSON.parse(String(init.body))).toEqual({
-      model: "image-model",
-      prompt: "A plain white square.",
+    expect(JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body))).toEqual({
+      model: "configured-image-model",
+      prompt: "A minimal orange circle centered on a plain white background.",
       size: "256x256",
       quality: "standard",
       n: 1,
     });
+  });
+
+  it.each([
+    "aW1hZ2U=",
+    Buffer.from("<svg></svg>", "utf8").toString("base64"),
+  ])("rejects Base64 that is not a supported raster image", async (b64_json) => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(jsonResponse({ data: [{ b64_json }] }));
+
+    const result = await testImageProvider(
+      {
+        baseUrl: "https://images.example.test/v1",
+        apiKey: "image-secret",
+        model: "image-model",
+        size: "256x256",
+        quality: "standard",
+        timeoutMs: 5000,
+      },
+      fetchImpl,
+    );
+
+    expect(result).toMatchObject({
+      ok: false,
+      kind: "image",
+      model: "image-model",
+      code: "INVALID_RESPONSE",
+    });
+    expect(JSON.stringify(result)).not.toContain(b64_json);
+  });
+
+  it("rejects non-canonical Base64 even when it decodes to supported image bytes", async () => {
+    expect(Buffer.from(nonCanonicalPngBase64, "base64")).toEqual(
+      Buffer.from(pngBase64, "base64"),
+    );
+    const fetchImpl = vi.fn().mockResolvedValue(
+      jsonResponse({ data: [{ b64_json: nonCanonicalPngBase64 }] }),
+    );
+
+    const result = await testImageProvider(
+      {
+        baseUrl: "https://images.example.test/v1",
+        apiKey: "image-secret",
+        model: "image-model",
+        size: "256x256",
+        quality: "standard",
+        timeoutMs: 5000,
+      },
+      fetchImpl,
+    );
+
+    expect(result).toMatchObject({
+      ok: false,
+      kind: "image",
+      model: "image-model",
+      code: "INVALID_RESPONSE",
+    });
+    expect(JSON.stringify(result)).not.toContain(nonCanonicalPngBase64);
   });
 
   it("rejects an oversized declared image response before reading and cancels it", async () => {
@@ -503,18 +729,24 @@ describe("provider connection probes", () => {
         },
         fetchImpl,
       ),
-    ).resolves.toMatchObject({ ok: false, code: "INVALID_RESPONSE" });
+    ).resolves.toMatchObject({
+      ok: false,
+      kind: "image",
+      model: "image-model",
+      code: "INVALID_RESPONSE",
+      suggestion: "确认供应商使用兼容接口格式，或更换兼容端点。",
+      latencyMs: expect.any(Number),
+    });
     expect(cancel).toHaveBeenCalledTimes(1);
   });
 
-  it("validates standard base64 metadata without calling decoder globals", async () => {
+  it("validates standard Base64 metadata without calling browser decoder globals", async () => {
     const fetchImpl = vi
       .fn()
-      .mockResolvedValue(jsonResponse({ data: [{ b64_json: "aW1hZ2U=" }] }));
+      .mockResolvedValue(jsonResponse({ data: [{ b64_json: pngBase64 }] }));
     const atobSpy = vi.spyOn(globalThis, "atob").mockImplementation(() => {
       throw new Error("base64 decoding is forbidden");
     });
-    const bufferFromSpy = vi.spyOn(Buffer, "from");
 
     await expect(
       testImageProvider(
@@ -526,9 +758,17 @@ describe("provider connection probes", () => {
         },
         fetchImpl,
       ),
-    ).resolves.toEqual({ ok: true, model: "image-model" });
+    ).resolves.toMatchObject({
+      ok: true,
+      kind: "image",
+      model: "image-model",
+      latencyMs: expect.any(Number),
+      preview: {
+        source: "data-url",
+        src: `data:image/png;base64,${pngBase64}`,
+      },
+    });
     expect(atobSpy).not.toHaveBeenCalled();
-    expect(bufferFromSpy).not.toHaveBeenCalled();
   });
 
   it("rejects base64 response metadata larger than 16 MiB", async () => {
@@ -549,8 +789,12 @@ describe("provider connection probes", () => {
       ),
     ).resolves.toEqual({
       ok: false,
+      kind: "image",
+      model: "image-model",
       code: "INVALID_RESPONSE",
-      message: "Image provider connection failed",
+      message: "供应商返回的数据格式不兼容。",
+      suggestion: "确认供应商使用兼容接口格式，或更换兼容端点。",
+      latencyMs: expect.any(Number),
     });
   });
 
@@ -580,8 +824,12 @@ describe("provider connection probes", () => {
       ),
     ).resolves.toEqual({
       ok: false,
+      kind: "image",
+      model: "image-model",
       code: "INVALID_RESPONSE",
-      message: "Image provider connection failed",
+      message: "供应商返回的数据格式不兼容。",
+      suggestion: "确认供应商使用兼容接口格式，或更换兼容端点。",
+      latencyMs: expect.any(Number),
     });
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
@@ -607,8 +855,12 @@ describe("provider connection probes", () => {
       ),
     ).resolves.toEqual({
       ok: false,
+      kind: "image",
+      model: "image-model",
       code: "INVALID_RESPONSE",
-      message: "Image provider connection failed",
+      message: "供应商返回的数据格式不兼容。",
+      suggestion: "确认供应商使用兼容接口格式，或更换兼容端点。",
+      latencyMs: expect.any(Number),
     });
   });
 
@@ -629,7 +881,16 @@ describe("provider connection probes", () => {
         },
         fetchImpl,
       ),
-    ).resolves.toEqual({ ok: true, model: "image-model" });
+    ).resolves.toMatchObject({
+      ok: true,
+      kind: "image",
+      model: "image-model",
+      latencyMs: expect.any(Number),
+      preview: {
+        source: "url",
+        src: "https://cdn.example.test/test.png?signature=abc",
+      },
+    });
   });
 
   it("rejects an image response without image data using a safe generic error", async () => {
@@ -647,8 +908,12 @@ describe("provider connection probes", () => {
       ),
     ).resolves.toEqual({
       ok: false,
+      kind: "image",
+      model: "image-model",
       code: "INVALID_RESPONSE",
-      message: "Image provider connection failed",
+      message: "供应商返回的数据格式不兼容。",
+      suggestion: "确认供应商使用兼容接口格式，或更换兼容端点。",
+      latencyMs: expect.any(Number),
     });
   });
 });

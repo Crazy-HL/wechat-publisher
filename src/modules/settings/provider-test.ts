@@ -5,23 +5,114 @@ import {
   type ImageProviderSettingsInput,
   type TextProviderSettingsInput,
 } from "./schemas";
-
-export type ProviderTestResult =
-  | { ok: true; model: string }
-  | {
-      ok: false;
-      code:
-        | `HTTP_${number}`
-        | "INVALID_RESPONSE"
-        | "NETWORK_ERROR"
-        | "TIMEOUT";
-      message: string;
-    };
+import type {
+  ProviderTestErrorCode,
+  ProviderTestFailure,
+  ProviderTestKind,
+  ProviderTestResult,
+  ProviderTestSuccess,
+} from "./provider-test-contract";
 
 type FetchImplementation = (
   input: RequestInfo | URL,
   init?: RequestInit,
 ) => Promise<Response>;
+
+type ProviderTransportFailure = {
+  ok: false;
+  code: ProviderTestErrorCode;
+};
+
+const providerErrorCopy: Record<
+  ProviderTestErrorCode,
+  { message: string; suggestion: string }
+> = {
+  HTTP_400: {
+    message: "请求参数、模型名或能力配置不受支持。",
+    suggestion: "核对模型名，并确认该模型支持当前文本或图片能力。",
+  },
+  HTTP_401: {
+    message: "API Key 无效、已过期或未被供应商识别。",
+    suggestion: "重新复制 API Key，并检查是否使用了正确的供应商地址。",
+  },
+  HTTP_403: {
+    message: "API Key 有效，但没有当前接口或模型权限。",
+    suggestion: "在供应商后台确认模型授权和账号权限。",
+  },
+  HTTP_404: {
+    message: "Base URL、接口路径或模型不存在。",
+    suggestion: "核对 Base URL、兼容接口路径和模型名称。",
+  },
+  HTTP_429: {
+    message: "请求过于频繁、额度不足或账号受限。",
+    suggestion: "检查余额与配额，稍后重试。",
+  },
+  HTTP_500: {
+    message: "供应商发生内部错误。",
+    suggestion: "稍后重试；持续失败时联系供应商。",
+  },
+  HTTP_503: {
+    message: "服务暂不可用，或所选模型不支持当前能力。",
+    suggestion: "稍后重试，并确认图片测试使用图片生成模型。",
+  },
+  TIMEOUT: {
+    message: "供应商未在超时时间内响应。",
+    suggestion: "检查网络、Base URL 和供应商状态后重试。",
+  },
+  NETWORK_ERROR: {
+    message: "应用无法连接供应商。",
+    suggestion: "检查网络、代理、DNS 和 Base URL。",
+  },
+  INVALID_RESPONSE: {
+    message: "供应商返回的数据格式不兼容。",
+    suggestion: "确认供应商使用兼容接口格式，或更换兼容端点。",
+  },
+  INVALID_SETTINGS: {
+    message: "Base URL、API Key 或模型名缺失或非法。",
+    suggestion: "补全并修正模型配置后重新测试。",
+  },
+  PROVIDER_ERROR: {
+    message: "发生未分类的供应商错误。",
+    suggestion: "检查配置后重试；持续失败时检查服务端脱敏日志。",
+  },
+};
+
+function elapsedSince(startedAt: number): number {
+  return Math.max(0, Date.now() - startedAt);
+}
+
+export function createProviderTestFailure(input: {
+  kind: ProviderTestKind;
+  model?: string;
+  code: ProviderTestErrorCode;
+  latencyMs?: number;
+}): ProviderTestFailure {
+  const copy = providerErrorCopy[input.code];
+  return {
+    ok: false,
+    kind: input.kind,
+    ...(input.model?.trim() ? { model: input.model.trim() } : {}),
+    code: input.code,
+    message: copy.message,
+    suggestion: copy.suggestion,
+    ...(input.latencyMs === undefined ? {} : { latencyMs: input.latencyMs }),
+  };
+}
+
+function mapHttpStatus(status: number): ProviderTestErrorCode {
+  switch (status) {
+    case 400:
+    case 401:
+    case 403:
+    case 404:
+    case 429:
+    case 500:
+    case 503:
+      return `HTTP_${status}`;
+    default:
+      return "PROVIDER_ERROR";
+  }
+}
 
 function urlHasCredentials(value: string): boolean {
   const schemeSeparator = value.indexOf("://");
@@ -201,26 +292,14 @@ function isTimeoutError(error: unknown): boolean {
   );
 }
 
-function failed(
-  provider: "Text" | "Image",
-  code: Exclude<ProviderTestResult, { ok: true }>["code"],
-): ProviderTestResult {
-  return {
-    ok: false,
-    code,
-    message: `${provider} provider connection failed`,
-  };
-}
-
 async function fetchProvider(
-  provider: "Text" | "Image",
   url: string,
   apiKey: string,
   timeoutMs: number,
   method: "GET" | "POST",
   body: unknown | undefined,
   fetchImpl: FetchImplementation,
-): Promise<Response | ProviderTestResult> {
+): Promise<Response | ProviderTransportFailure> {
   try {
     const response = await fetchImpl(url, {
       method,
@@ -237,14 +316,14 @@ async function fetchProvider(
     });
     if (!response.ok) {
       await cancelResponseBody(response);
-      return failed(provider, `HTTP_${response.status}`);
+      return { ok: false, code: mapHttpStatus(response.status) };
     }
     return response;
   } catch (error) {
-    return failed(
-      provider,
-      isTimeoutError(error) ? "TIMEOUT" : "NETWORK_ERROR",
-    );
+    return {
+      ok: false,
+      code: isTimeoutError(error) ? "TIMEOUT" : "NETWORK_ERROR",
+    };
   }
 }
 
@@ -252,14 +331,34 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function hasSuccessfulStructuredTextPayload(value: unknown): boolean {
+const maxTextPreviewCharacters = 200;
+
+function normalizedTextPreview(value: string): {
+  text: string;
+  truncated: boolean;
+} | null {
+  const normalized = value.replace(/\s+/g, " ").trim();
+  if (!normalized) {
+    return null;
+  }
+  const characters = Array.from(normalized);
+  if (characters.length <= maxTextPreviewCharacters) {
+    return { text: normalized, truncated: false };
+  }
+  return {
+    text: `${characters.slice(0, maxTextPreviewCharacters - 1).join("")}…`,
+    truncated: true,
+  };
+}
+
+function textPayload(value: unknown, fallbackModel: string) {
   if (!isJsonObject(value) || !Array.isArray(value.choices)) {
-    return false;
+    return null;
   }
 
   const choice = value.choices[0];
   if (!isJsonObject(choice) || !isJsonObject(choice.message)) {
-    return false;
+    return null;
   }
 
   const { content, refusal } = choice.message;
@@ -267,18 +366,25 @@ function hasSuccessfulStructuredTextPayload(value: unknown): boolean {
     typeof content !== "string" ||
     (refusal !== undefined && refusal !== null && refusal !== "")
   ) {
-    return false;
+    return null;
   }
 
   try {
     const structured = JSON.parse(content) as unknown;
-    return (
-      isJsonObject(structured) &&
-      Object.keys(structured).length === 1 &&
-      structured.ok === true
-    );
+    if (!isJsonObject(structured) || typeof structured.message !== "string") {
+      return null;
+    }
+    const preview = normalizedTextPreview(structured.message);
+    if (!preview) {
+      return null;
+    }
+    const model =
+      typeof value.model === "string" && value.model.trim()
+        ? value.model.trim()
+        : fallbackModel;
+    return { model, preview };
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -287,8 +393,8 @@ export async function testTextProvider(
   fetchImpl: FetchImplementation = fetch,
 ): Promise<ProviderTestResult> {
   const settings = textProviderSettingsSchema.parse(input);
+  const startedAt = Date.now();
   const response = await fetchProvider(
-    "Text",
     endpoint(settings.baseUrl, "/chat/completions"),
     settings.apiKey,
     settings.timeoutMs,
@@ -298,7 +404,8 @@ export async function testTextProvider(
       messages: [
         {
           role: "user",
-          content: 'Return exactly {"ok":true}.',
+          content:
+            '请返回 JSON：{"message":"一句简短的中文连接成功确认"}。不要输出其他内容。',
         },
       ],
       response_format: {
@@ -309,34 +416,98 @@ export async function testTextProvider(
           schema: {
             type: "object",
             properties: {
-              ok: { type: "boolean", const: true },
+              message: { type: "string", minLength: 1, maxLength: 1000 },
             },
-            required: ["ok"],
+            required: ["message"],
             additionalProperties: false,
           },
         },
       },
       temperature: 0,
-      max_tokens: 8,
+      max_tokens: 128,
     },
     fetchImpl,
   );
+
   if (!(response instanceof Response)) {
-    return response;
+    return createProviderTestFailure({
+      kind: "text",
+      model: settings.model,
+      code: response.code,
+      latencyMs: elapsedSince(startedAt),
+    });
   }
 
-  try {
-    const bounded = await readBoundedJson(
-      response,
-      providerResponseBodyLimits.text,
-    );
-    if (!bounded.ok || !hasSuccessfulStructuredTextPayload(bounded.value)) {
-      return failed("Text", "INVALID_RESPONSE");
-    }
-    return { ok: true, model: settings.model };
-  } catch {
-    return failed("Text", "INVALID_RESPONSE");
+  const bounded = await readBoundedJson(
+    response,
+    providerResponseBodyLimits.text,
+  );
+  const parsed = bounded.ok ? textPayload(bounded.value, settings.model) : null;
+  if (!parsed) {
+    return createProviderTestFailure({
+      kind: "text",
+      model: settings.model,
+      code: "INVALID_RESPONSE",
+      latencyMs: elapsedSince(startedAt),
+    });
   }
+
+  return {
+    ok: true,
+    kind: "text",
+    model: parsed.model,
+    latencyMs: elapsedSince(startedAt),
+    preview: parsed.preview,
+  };
+}
+
+type SupportedImageMime =
+  | "image/png"
+  | "image/jpeg"
+  | "image/webp"
+  | "image/gif";
+
+function startsWithBytes(bytes: Uint8Array, signature: number[]): boolean {
+  return signature.every((byte, index) => bytes[index] === byte);
+}
+
+function detectImageMime(base64: string): SupportedImageMime | null {
+  const bytes = Buffer.from(base64, "base64");
+  if (bytes.toString("base64") !== base64) {
+    return null;
+  }
+  if (
+    startsWithBytes(bytes, [
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    ])
+  ) {
+    return "image/png";
+  }
+  if (startsWithBytes(bytes, [0xff, 0xd8, 0xff])) {
+    return "image/jpeg";
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes.subarray(0, 4).toString("ascii") === "RIFF" &&
+    bytes.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  const gifHeader = bytes.subarray(0, 6).toString("ascii");
+  if (gifHeader === "GIF87a" || gifHeader === "GIF89a") {
+    return "image/gif";
+  }
+  return null;
+}
+
+function imageDimensions(size: string): { width: number; height: number } | null {
+  const match = /^(\d{1,5})x(\d{1,5})$/.exec(size.trim());
+  if (!match) {
+    return null;
+  }
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  return width > 0 && height > 0 ? { width, height } : null;
 }
 
 export async function testImageProvider(
@@ -344,46 +515,87 @@ export async function testImageProvider(
   fetchImpl: FetchImplementation = fetch,
 ): Promise<ProviderTestResult> {
   const settings = imageProviderSettingsSchema.parse(input);
+  const startedAt = Date.now();
   const response = await fetchProvider(
-    "Image",
     endpoint(settings.baseUrl, "/images/generations"),
     settings.apiKey,
     settings.timeoutMs,
     "POST",
     {
       model: settings.model,
-      prompt: "A plain white square.",
+      prompt: "A minimal orange circle centered on a plain white background.",
       size: settings.size,
       quality: settings.quality,
       n: 1,
     },
     fetchImpl,
   );
+
   if (!(response instanceof Response)) {
-    return response;
+    return createProviderTestFailure({
+      kind: "image",
+      model: settings.model,
+      code: response.code,
+      latencyMs: elapsedSince(startedAt),
+    });
   }
 
-  try {
-    const bounded = await readBoundedJson(
-      response,
-      providerResponseBodyLimits.image,
-    );
-    if (!bounded.ok) {
-      return failed("Image", "INVALID_RESPONSE");
-    }
-    const payload = bounded.value as {
-      data?: Array<{ url?: unknown; b64_json?: unknown }>;
-    };
-    const image = payload.data?.[0];
-    if (
-      !image ||
-      (!imageUrlMetadataSchema.safeParse(image.url).success &&
-        !isStandardBase64Metadata(image.b64_json))
-    ) {
-      return failed("Image", "INVALID_RESPONSE");
-    }
-    return { ok: true, model: settings.model };
-  } catch {
-    return failed("Image", "INVALID_RESPONSE");
+  const bounded = await readBoundedJson(
+    response,
+    providerResponseBodyLimits.image,
+  );
+  if (!bounded.ok || !isJsonObject(bounded.value)) {
+    return createProviderTestFailure({
+      kind: "image",
+      model: settings.model,
+      code: "INVALID_RESPONSE",
+      latencyMs: elapsedSince(startedAt),
+    });
   }
+
+  const data = Array.isArray(bounded.value.data) ? bounded.value.data : [];
+  const image = isJsonObject(data[0]) ? data[0] : null;
+  const dimensions = imageDimensions(settings.size);
+  const model =
+    typeof bounded.value.model === "string" && bounded.value.model.trim()
+      ? bounded.value.model.trim()
+      : settings.model;
+
+  let preview:
+    | Extract<ProviderTestSuccess, { kind: "image" }>["preview"]
+    | null = null;
+
+  if (image && imageUrlMetadataSchema.safeParse(image.url).success) {
+    preview = {
+      source: "url",
+      src: image.url as string,
+      ...(dimensions ?? {}),
+    };
+  } else if (image && isStandardBase64Metadata(image.b64_json)) {
+    const mime = detectImageMime(image.b64_json);
+    if (mime) {
+      preview = {
+        source: "data-url",
+        src: `data:${mime};base64,${image.b64_json}`,
+        ...(dimensions ?? {}),
+      };
+    }
+  }
+
+  if (!preview) {
+    return createProviderTestFailure({
+      kind: "image",
+      model: settings.model,
+      code: "INVALID_RESPONSE",
+      latencyMs: elapsedSince(startedAt),
+    });
+  }
+
+  return {
+    ok: true,
+    kind: "image",
+    model,
+    latencyMs: elapsedSince(startedAt),
+    preview,
+  };
 }
