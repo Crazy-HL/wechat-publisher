@@ -45,3 +45,55 @@ export const brandProfiles = sqliteTable("brand_profiles", {
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });
+
+export const workflowTemplates = sqliteTable("workflow_templates", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  description: text("description").notNull(),
+  status: text("status").notNull(),
+  automationMode: text("automation_mode").notNull(),
+  publishMethod: text("publish_method").notNull(),
+  defaultAuthor: text("default_author").notNull(),
+  defaultTheme: text("default_theme").notNull(),
+  defaultColor: text("default_color").notNull(),
+  stepsJson: text("steps_json").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+export const workflowRuns = sqliteTable("workflow_runs", {
+  id: text("id").primaryKey(),
+  templateId: text("template_id").notNull(),
+  title: text("title").notNull(),
+  topic: text("topic").notNull(),
+  columnName: text("column_name").notNull(),
+  status: text("status").notNull(),
+  currentStepKey: text("current_step_key").notNull(),
+  scheduledPublishAt: integer("scheduled_publish_at", {
+    mode: "timestamp_ms",
+  }),
+  sourceUrl: text("source_url").notNull(),
+  articlePath: text("article_path").notNull(),
+  coverPath: text("cover_path").notNull(),
+  notes: text("notes").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+export const workflowRunSteps = sqliteTable("workflow_run_steps", {
+  id: text("id").primaryKey(),
+  runId: text("run_id").notNull(),
+  stepKey: text("step_key").notNull(),
+  name: text("name").notNull(),
+  type: text("type").notNull(),
+  executorType: text("executor_type").notNull(),
+  status: text("status").notNull(),
+  orderIndex: integer("order_index").notNull(),
+  startedAt: integer("started_at", { mode: "timestamp_ms" }),
+  completedAt: integer("completed_at", { mode: "timestamp_ms" }),
+  errorMessage: text("error_message").notNull(),
+  notes: text("notes").notNull(),
+  outputJson: text("output_json").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
