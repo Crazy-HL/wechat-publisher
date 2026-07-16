@@ -3,8 +3,9 @@ import { z } from "zod";
 import { createServerAuthContext } from "@/modules/auth/server-context";
 import { createRuntimePaths } from "@/modules/runtime/paths";
 import { createMachineSettingsService } from "@/modules/settings/bootstrap";
-import { guardMutationRequest } from "@/modules/security/mutation-request";
+import { providerTestKindSchema } from "@/modules/settings/provider-test-contract";
 import {
+  createProviderTestFailure,
   testImageProvider,
   testTextProvider,
 } from "@/modules/settings/provider-test";
@@ -14,6 +15,7 @@ import {
   textProviderSaveSchema,
   textProviderSettingsSchema,
 } from "@/modules/settings/schemas";
+import { guardMutationRequest } from "@/modules/security/mutation-request";
 
 const apiKey = "apiKey";
 const testInputSchema = z.discriminatedUnion("kind", [
@@ -21,24 +23,51 @@ const testInputSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("image"), settings: imageProviderSaveSchema }),
 ]);
 
+function invalidRequest() {
+  return NextResponse.json(
+    { error: "Invalid provider test request" },
+    { status: 400 },
+  );
+}
+
 export async function POST(request: Request) {
   const rejection = guardMutationRequest(request, { body: "json" });
   if (rejection) {
     return rejection;
   }
 
+  let raw: unknown;
   try {
-    const input = testInputSchema.parse(await request.json());
+    raw = await request.json();
+  } catch {
+    return invalidRequest();
+  }
+
+  const rawKind =
+    typeof raw === "object" && raw !== null && "kind" in raw
+      ? (raw as { kind?: unknown }).kind
+      : undefined;
+  const kindResult = providerTestKindSchema.safeParse(rawKind);
+  if (!kindResult.success) {
+    return invalidRequest();
+  }
+  const kind = kindResult.data;
+
+  try {
+    const input = testInputSchema.parse(raw);
     const { database } = await createServerAuthContext();
     const service = await createMachineSettingsService(
       database,
       createRuntimePaths().machineKeyPath,
     );
-    const namespace = input.kind === "text" ? "ai.text" : "ai.image";
+    const namespace = kind === "text" ? "ai.text" : "ai.image";
     const storedApiKey =
       input.settings.apiKey ?? (await service.getSecret(namespace, apiKey));
     if (!storedApiKey) {
-      throw new Error("Provider API key is required");
+      return NextResponse.json(
+        createProviderTestFailure({ kind, code: "INVALID_SETTINGS" }),
+        { status: 400 },
+      );
     }
 
     if (input.kind === "text") {
@@ -56,11 +85,7 @@ export async function POST(request: Request) {
     return NextResponse.json(await testImageProvider(settings));
   } catch {
     return NextResponse.json(
-      {
-        ok: false,
-        code: "INVALID_SETTINGS",
-        message: "Provider settings are invalid",
-      },
+      createProviderTestFailure({ kind, code: "INVALID_SETTINGS" }),
       { status: 400 },
     );
   }
