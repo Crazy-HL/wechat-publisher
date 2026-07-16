@@ -48,6 +48,118 @@ function imageResult(
   };
 }
 
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Uint8Array): Buffer {
+  const typeBytes = Buffer.from(type, "ascii");
+  const chunk = Buffer.alloc(12 + data.length);
+  chunk.writeUInt32BE(data.length, 0);
+  typeBytes.copy(chunk, 4);
+  Buffer.from(data).copy(chunk, 8);
+  chunk.writeUInt32BE(
+    crc32(Buffer.concat([typeBytes, Buffer.from(data)])),
+    8 + data.length,
+  );
+  return chunk;
+}
+
+function pngWithTruncatedStoredDeflate(): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(1, 0);
+  ihdr.writeUInt32BE(1, 4);
+  ihdr.set([8, 6, 0, 0, 0], 8);
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr),
+    pngChunk(
+      "IDAT",
+      Buffer.from([0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff]),
+    ),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+function jpegSegment(marker: number, payload: readonly number[]): Buffer {
+  const segment = Buffer.alloc(4 + payload.length);
+  segment.set([0xff, marker], 0);
+  segment.writeUInt16BE(payload.length + 2, 2);
+  segment.set(payload, 4);
+  return segment;
+}
+
+function jpegWithoutReferencedTables(): Buffer {
+  return Buffer.concat([
+    Buffer.from([0xff, 0xd8]),
+    jpegSegment(0xc0, [8, 0, 1, 0, 1, 1, 1, 0x11, 0]),
+    jpegSegment(0xda, [1, 1, 0, 0, 63, 0]),
+    Buffer.from([0x01, 0xff, 0xd9]),
+  ]);
+}
+
+function minimallyWrappedWebp(kind: "VP8 " | "VP8L"): Buffer {
+  const payload =
+    kind === "VP8 "
+      ? Buffer.from([
+          0x30, 0, 0,
+          0x9d, 0x01, 0x2a,
+          3, 0,
+          2, 0,
+          0,
+        ])
+      : Buffer.from([0x2f, 0x02, 0x40, 0x00, 0x00, 0x00]);
+  const padding = payload.length % 2 === 0 ? Buffer.alloc(0) : Buffer.from([0]);
+  const chunk = Buffer.alloc(8);
+  chunk.write(kind, 0, "ascii");
+  chunk.writeUInt32LE(payload.length, 4);
+  const body = Buffer.concat([Buffer.from("WEBP", "ascii"), chunk, payload, padding]);
+  const riff = Buffer.alloc(8);
+  riff.write("RIFF", 0, "ascii");
+  riff.writeUInt32LE(body.length, 4);
+  return Buffer.concat([riff, body]);
+}
+
+function gifWithInsufficientPixels(hasGlobalColorTable: boolean): Buffer {
+  const packed = hasGlobalColorTable ? 0x80 : 0;
+  return Buffer.from([
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+    3, 0, 2, 0, packed, 0, 0,
+    ...(hasGlobalColorTable ? [0, 0, 0, 0xff, 0xff, 0xff] : []),
+    0x2c,
+    0, 0, 0, 0, 3, 0, 2, 0, 0,
+    2,
+    2, 0x44, 0x01, 0,
+    0x3b,
+  ]);
+}
+
+function gifWithFragmentedData(extensionSubblocks: number): Buffer {
+  return Buffer.from([
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+    3, 0, 2, 0, 0x80, 0, 0,
+    0x4c, 0x69, 0x71, 0xff, 0x80, 0,
+    0x21,
+    0xfe,
+    ...Array.from({ length: extensionSubblocks }, () => [1, 0x41]).flat(),
+    0,
+    0x2c,
+    0, 0, 0, 0, 3, 0, 2, 0, 0,
+    2,
+    1, 0x8c,
+    1, 0x5f,
+    0,
+    0x3b,
+  ]);
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
 });
@@ -189,6 +301,87 @@ describe("provider test result contract", () => {
         imageResult({ source: "data-url", src, width: 1, height: 1 }),
       ),
     ).toBeNull();
+  });
+
+  it.each([
+    {
+      label: "PNG with a final empty stored block but no Adler-32",
+      mime: "image/png",
+      bytes: pngWithTruncatedStoredDeflate(),
+      width: 1,
+      height: 1,
+    },
+    {
+      label: "JPEG with consistent components but no referenced DQT/DHT",
+      mime: "image/jpeg",
+      bytes: jpegWithoutReferencedTables(),
+      width: 1,
+      height: 1,
+    },
+    {
+      label: "WebP VP8 frame header plus one arbitrary byte",
+      mime: "image/webp",
+      bytes: minimallyWrappedWebp("VP8 "),
+      width: 3,
+      height: 2,
+    },
+    {
+      label: "WebP VP8L frame header plus one arbitrary byte",
+      mime: "image/webp",
+      bytes: minimallyWrappedWebp("VP8L"),
+      width: 3,
+      height: 2,
+    },
+    {
+      label: "GIF without a color table and with too few decoded pixels",
+      mime: "image/gif",
+      bytes: gifWithInsufficientPixels(false),
+      width: 3,
+      height: 2,
+    },
+    {
+      label: "GIF with a color table but too few decoded pixels",
+      mime: "image/gif",
+      bytes: gifWithInsufficientPixels(true),
+      width: 3,
+      height: 2,
+    },
+  ])("rejects minimally wrapped $label", ({ mime, bytes, width, height }) => {
+    expect(
+      parseProviderTestResult(
+        imageResult({
+          source: "data-url",
+          src: `data:${mime};base64,${bytes.toString("base64")}`,
+          width,
+          height,
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it("rejects a GIF that exceeds the bounded subblock work budget", () => {
+    const bytes = gifWithFragmentedData(8_193);
+    expect(
+      parseProviderTestResult(
+        imageResult({
+          source: "data-url",
+          src: `data:image/gif;base64,${bytes.toString("base64")}`,
+          width: 3,
+          height: 2,
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it("accepts a valid GIF with a large fragmented extension and image stream", () => {
+    const bytes = gifWithFragmentedData(1_024);
+    const value = imageResult({
+      source: "data-url",
+      src: `data:image/gif;base64,${bytes.toString("base64")}`,
+      width: 3,
+      height: 2,
+    });
+    expect(parseProviderTestResult(value)).toEqual(value);
   });
 
   it("counts the text preview limit by Unicode code point", () => {

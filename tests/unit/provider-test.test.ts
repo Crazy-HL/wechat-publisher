@@ -8,8 +8,8 @@ import {
 import { parseProviderTestResult } from "@/modules/settings/provider-test-contract";
 
 const pngBase64 =
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9RYVFHYAAAAASUVORK5CYII=";
-const nonCanonicalPngBase64 = `${pngBase64.slice(0, -2)}J=`;
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4////fwAJ+wP9KobjigAAAABJRU5ErkJggg==";
+const nonCanonicalPngBase64 = `${pngBase64.slice(0, -3)}h==`;
 const validImageFixtures = [
   {
     mime: "image/png",
@@ -102,6 +102,22 @@ function pngWithInvalidOneByteIdat(): Buffer {
   ]);
 }
 
+function pngWithTruncatedStoredDeflate(): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(1, 0);
+  ihdr.writeUInt32BE(1, 4);
+  ihdr.set([8, 6, 0, 0, 0], 8);
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr),
+    pngChunk(
+      "IDAT",
+      Buffer.from([0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff]),
+    ),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
 function pngWithCorruptedCriticalCrc(): Buffer {
   const bytes = Buffer.from(pngBase64, "base64");
   bytes[29] = (bytes[29] as number) ^ 0xff;
@@ -151,11 +167,42 @@ function minimallyWrappedInvalidJpeg(options: {
   ]);
 }
 
+function jpegWithoutReferencedTables(): Buffer {
+  return Buffer.concat([
+    Buffer.from([0xff, 0xd8]),
+    jpegSegment(0xc0, [8, 0, 1, 0, 1, 1, 1, 0x11, 0]),
+    jpegSegment(0xda, [1, 1, 0, 0, 63, 0]),
+    Buffer.from([0x01, 0xff, 0xd9]),
+  ]);
+}
+
 function headerOnlyWebp(kind: "VP8 " | "VP8L"): Buffer {
   const payload =
     kind === "VP8 "
       ? Buffer.from([0x10, 0, 0, 0x9d, 0x01, 0x2a, 3, 0, 2, 0])
       : Buffer.from([0x2f, 2, 0x40, 0, 0]);
+  const padding = payload.length % 2 === 0 ? Buffer.alloc(0) : Buffer.from([0]);
+  const chunk = Buffer.alloc(8);
+  chunk.write(kind, 0, "ascii");
+  chunk.writeUInt32LE(payload.length, 4);
+  const body = Buffer.concat([Buffer.from("WEBP", "ascii"), chunk, payload, padding]);
+  const riff = Buffer.alloc(8);
+  riff.write("RIFF", 0, "ascii");
+  riff.writeUInt32LE(body.length, 4);
+  return Buffer.concat([riff, body]);
+}
+
+function minimallyWrappedWebp(kind: "VP8 " | "VP8L"): Buffer {
+  const payload =
+    kind === "VP8 "
+      ? Buffer.from([
+          0x30, 0, 0,
+          0x9d, 0x01, 0x2a,
+          3, 0,
+          2, 0,
+          0,
+        ])
+      : Buffer.from([0x2f, 0x02, 0x40, 0x00, 0x00, 0x00]);
   const padding = payload.length % 2 === 0 ? Buffer.alloc(0) : Buffer.from([0]);
   const chunk = Buffer.alloc(8);
   chunk.write(kind, 0, "ascii");
@@ -175,6 +222,51 @@ function gifWithMeaninglessLzwByte(): Buffer {
     0, 0, 0, 0, 3, 0, 2, 0, 0,
     2,
     1, 0xff, 0,
+    0x3b,
+  ]);
+}
+
+function gifWithInsufficientPixels(hasGlobalColorTable: boolean): Buffer {
+  const packed = hasGlobalColorTable ? 0x80 : 0;
+  return Buffer.from([
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+    3, 0, 2, 0, packed, 0, 0,
+    ...(hasGlobalColorTable ? [0, 0, 0, 0xff, 0xff, 0xff] : []),
+    0x2c,
+    0, 0, 0, 0, 3, 0, 2, 0, 0,
+    2,
+    2, 0x44, 0x01, 0,
+    0x3b,
+  ]);
+}
+
+function gifWithFragmentedData(options: {
+  extensionSubblocks?: number;
+  imageSubblocks?: readonly number[];
+} = {}): Buffer {
+  const extension =
+    options.extensionSubblocks === undefined
+      ? []
+      : [
+          0x21,
+          0xfe,
+          ...Array.from(
+            { length: options.extensionSubblocks },
+            () => [1, 0x41],
+          ).flat(),
+          0,
+        ];
+  const imageBytes = options.imageSubblocks ?? [0x8c, 0x5f];
+  return Buffer.from([
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+    3, 0, 2, 0, 0x80, 0, 0,
+    0x4c, 0x69, 0x71, 0xff, 0x80, 0,
+    ...extension,
+    0x2c,
+    0, 0, 0, 0, 3, 0, 2, 0, 0,
+    2,
+    ...imageBytes.flatMap((byte) => [1, byte]),
+    0,
     0x3b,
   ]);
 }
@@ -1167,12 +1259,20 @@ describe("provider connection probes", () => {
       bytes: pngWithCorruptedCriticalCrc(),
     },
     {
+      label: "PNG with a final empty stored block but no Adler-32",
+      bytes: pngWithTruncatedStoredDeflate(),
+    },
+    {
       label: "JPEG with an SOS length of 2 and immediate EOI",
       bytes: minimallyWrappedInvalidJpeg({ emptySos: true }),
     },
     {
       label: "JPEG with inconsistent SOF/SOS component structure",
       bytes: minimallyWrappedInvalidJpeg({ inconsistentSos: true }),
+    },
+    {
+      label: "JPEG with consistent components but no referenced DQT/DHT",
+      bytes: jpegWithoutReferencedTables(),
     },
     {
       label: "WebP VP8 payload containing only its 10-byte header",
@@ -1183,8 +1283,24 @@ describe("provider connection probes", () => {
       bytes: headerOnlyWebp("VP8L"),
     },
     {
+      label: "WebP VP8 frame header plus one arbitrary byte",
+      bytes: minimallyWrappedWebp("VP8 "),
+    },
+    {
+      label: "WebP VP8L frame header plus one arbitrary byte",
+      bytes: minimallyWrappedWebp("VP8L"),
+    },
+    {
       label: "GIF with one meaningless LZW data byte",
       bytes: gifWithMeaninglessLzwByte(),
+    },
+    {
+      label: "GIF without a color table and with too few decoded pixels",
+      bytes: gifWithInsufficientPixels(false),
+    },
+    {
+      label: "GIF with a color table but too few decoded pixels",
+      bytes: gifWithInsufficientPixels(true),
     },
   ])("rejects a minimally wrapped non-decodable $label", async ({ bytes }) => {
     const b64Json = bytes.toString("base64");
@@ -1192,6 +1308,63 @@ describe("provider connection probes", () => {
       {
         baseUrl: "https://images.example.test/v1",
         apiKey: "adversarial-image-secret",
+        model: "image-model",
+        size: "256x256",
+        quality: "standard",
+        timeoutMs: 5000,
+      },
+      vi.fn().mockResolvedValue(jsonResponse({ data: [{ b64_json: b64Json }] })),
+    );
+
+    expect(result).toMatchObject({
+      ok: false,
+      kind: "image",
+      model: "image-model",
+      code: "INVALID_RESPONSE",
+    });
+    expect(parseProviderTestResult(result)).toEqual(result);
+    expect(JSON.stringify(result)).not.toContain(b64Json);
+  });
+
+  it.each([
+    {
+      label: "a large fragmented extension below the work budget",
+      bytes: gifWithFragmentedData({ extensionSubblocks: 1_024 }),
+    },
+    {
+      label: "image LZW bytes split across one-byte subblocks",
+      bytes: gifWithFragmentedData({ imageSubblocks: [0x8c, 0x5f] }),
+    },
+  ])("accepts $label", async ({ bytes }) => {
+    const result = await testImageProvider(
+      {
+        baseUrl: "https://images.example.test/v1",
+        apiKey: "fragmented-gif-secret",
+        model: "image-model",
+        size: "256x256",
+        quality: "standard",
+        timeoutMs: 5000,
+      },
+      vi.fn().mockResolvedValue(
+        jsonResponse({ data: [{ b64_json: bytes.toString("base64") }] }),
+      ),
+    );
+
+    expect(result).toMatchObject({
+      ok: true,
+      kind: "image",
+      preview: { source: "data-url", width: 3, height: 2 },
+    });
+    expect(parseProviderTestResult(result)).toEqual(result);
+  });
+
+  it("rejects a GIF that exceeds the bounded subblock work budget", async () => {
+    const bytes = gifWithFragmentedData({ extensionSubblocks: 8_193 });
+    const b64Json = bytes.toString("base64");
+    const result = await testImageProvider(
+      {
+        baseUrl: "https://images.example.test/v1",
+        apiKey: "fragmented-gif-secret",
         model: "image-model",
         size: "256x256",
         quality: "standard",
@@ -1371,6 +1544,70 @@ describe("provider connection probes", () => {
     expect(serialized).not.toContain(b64Json);
     expect(serialized).not.toContain(dataUrl);
   });
+
+  it.each([
+    {
+      label: "fully percent-encoded canonical Base64 API key",
+      canonical: (secret: string) =>
+        Buffer.from(secret, "utf8").toString("base64"),
+      encoded: percentEncodeAll,
+    },
+    {
+      label: "mixed-percent-encoded canonical Base64 API key",
+      canonical: (secret: string) =>
+        Buffer.from(secret, "utf8").toString("base64"),
+      encoded: percentEncodeAlternating,
+    },
+    {
+      label: "fully percent-encoded canonical Base64 Bearer credential",
+      canonical: (secret: string) =>
+        Buffer.from(`Bearer ${secret}`, "utf8").toString("base64"),
+      encoded: percentEncodeAll,
+    },
+    {
+      label: "mixed-percent-encoded canonical Base64 Bearer credential",
+      canonical: (secret: string) =>
+        Buffer.from(`Bearer ${secret}`, "utf8").toString("base64"),
+      encoded: percentEncodeAlternating,
+    },
+  ])(
+    "rejects $label embedded in decoded image metadata",
+    async ({ canonical, encoded }) => {
+      const secret = "sk-percent-base64-image-secret";
+      const canonicalCredential = canonical(secret);
+      const encodedCredential = encoded(canonicalCredential);
+      const b64Json = pngWithText(encodedCredential);
+      const dataUrl = `data:image/png;base64,${b64Json}`;
+      const result = await testImageProvider(
+        {
+          baseUrl: "https://images.example.test/v1",
+          apiKey: secret,
+          model: "configured-image-model",
+          size: "256x256",
+          quality: "standard",
+          timeoutMs: 5000,
+        },
+        vi
+          .fn()
+          .mockResolvedValue(jsonResponse({ data: [{ b64_json: b64Json }] })),
+      );
+
+      expect(result).toMatchObject({
+        ok: false,
+        kind: "image",
+        model: "configured-image-model",
+        code: "INVALID_RESPONSE",
+      });
+      expect(parseProviderTestResult(result)).toEqual(result);
+      const serialized = JSON.stringify(result);
+      expect(serialized).not.toContain(secret);
+      expect(serialized).not.toContain(`Bearer ${secret}`);
+      expect(serialized).not.toContain(canonicalCredential);
+      expect(serialized).not.toContain(encodedCredential);
+      expect(serialized).not.toContain(b64Json);
+      expect(serialized).not.toContain(dataUrl);
+    },
+  );
 
   it("accepts a large-ish bounded image after credential scanning", async () => {
     const b64Json = pngWithText("safe metadata ".repeat(24_000));

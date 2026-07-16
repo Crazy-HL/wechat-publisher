@@ -698,3 +698,122 @@ src/modules/settings/provider-test.ts
 tests/unit/provider-test-contract.test.ts
 tests/unit/provider-test.test.ts
 ```
+
+---
+
+## Senior re-review third fix cycle — 2026-07-16
+
+### Technically verified root causes and data flows
+
+1. **Percent-encoded canonical-Base64 credentials in decoded image metadata:** `verifyImage` decoded provider `b64_json` into bytes and delegated reflection checks to `bytesReflectCredential`. The direct-byte branch scanned the complete `credentialCandidates(apiKey)` set (literal key, literal Bearer, canonical Base64 key, canonical Base64 Bearer), but the single percent-decoded branch scanned only literal key/Bearer. Therefore fully or partially percent-encoded canonical-Base64 credential metadata survived the decoded-image guard and reached structural verification.
+2. **Minimally wrapped non-decodable streams:** the shared producer/contract verifier still accepted a final stored PNG DEFLATE block without a complete zlib trailer, baseline JPEG scans without referenced DQT/DHT tables, VP8/VP8L header-plus-one-byte wrappers, and GIF image streams with no color table or too few decoded pixels. Both producer success parsing and browser-side runtime-contract parsing reused this verifier, so the same weak acceptance propagated through both paths.
+3. **GIF fragmented-subblock amplification:** GIF extension and image-data parsing represented each size-prefixed subblock as a separate `{start,end}` object. A response within the existing 16 MiB cap could therefore cause disproportionate heap/object overhead before validation completed.
+
+### Exact RED evidence (tests added before production changes)
+
+#### Percent-encoded canonical-Base64 credentials
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts -t "fully percent-encoded canonical"
+```
+
+Exit 1: **2 failed, 124 skipped**. Both fully percent-encoded canonical-Base64 key/Bearer metadata cases returned image success instead of generic `INVALID_RESPONSE`.
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts -t "mixed-percent-encoded canonical"
+```
+
+Exit 1: **2 failed, 124 skipped**. Both mixed-percent-encoded canonical-Base64 key/Bearer metadata cases returned image success instead of generic `INVALID_RESPONSE`.
+
+#### Producer codec bypasses
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts -t "minimally wrapped non-decodable"
+```
+
+Exit 1: **6 failed, 7 passed, 113 skipped**. The new PNG, JPEG, VP8, VP8L, and GIF adversarial fixtures were accepted as successes instead of generic image `INVALID_RESPONSE` failures.
+
+#### Shared contract codec and GIF budget bypasses
+
+```bash
+npx vitest run tests/unit/provider-test-contract.test.ts -t "minimally wrapped|work budget"
+```
+
+Exit 1: **7 failed, 27 skipped**. The shared runtime contract parsed the non-decodable image successes and over-budget fragmented GIF instead of rejecting them.
+
+#### Producer GIF work budget
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts -t "subblock work budget|large fragmented extension|image LZW bytes split"
+```
+
+Exit 1: **1 failed, 2 passed, 123 skipped**. The budget-exceeding fragmented GIF returned success instead of generic `INVALID_RESPONSE`; the below-budget fragmented extension and one-byte image subblocks were already accepted.
+
+### Minimal implementation
+
+- `bytesReflectCredential` now computes `credentialCandidates(apiKey)` once and scans the complete bounded set both before and after the existing single percent-decoding pass. It does not recursively decode metadata or search arbitrary Base64 substrings.
+- The shared synchronous browser-compatible verifier now conservatively validates PNG zlib/DEFLATE termination, exact Adler-32, inflated scanline size, and filter bytes; requires JPEG baseline scan components to reference parsed DQT/DHT tables; rejects non-credible tiny VP8/VP8L payloads; and requires GIF color tables plus an LZW stream yielding exactly the image pixel count.
+- GIF extension blocks skip directly, while image LZW reads bytes/bits across size-prefixed subblocks using a streaming cursor. Work is bounded by 8,192 GIF block/subblock items and 1,000,000 LZW codes; no per-subblock range/object arrays or test-only production APIs were added.
+- The retained 1x1 PNG fixture was replaced with a structurally valid PNG whose zlib Adler-32 matches its decompressed scanline. Existing valid PNG/JPEG/WebP/GIF and large safe metadata behavior remains covered.
+
+### Exact GREEN evidence
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts -t "fully percent-encoded canonical|mixed-percent-encoded canonical"
+```
+
+Exit 0: **4 passed, 122 skipped**.
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts -t "minimally wrapped non-decodable"
+```
+
+Exit 0: **13 passed, 113 skipped**.
+
+```bash
+npx vitest run tests/unit/provider-test-contract.test.ts -t "minimally wrapped|work budget"
+```
+
+Exit 0: **7 passed, 27 skipped**.
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts -t "GIF without a color table|GIF with a color table but too few|subblock work budget|large fragmented extension|image LZW bytes split|structurally valid 'image/gif'"
+```
+
+Exit 0: **6 passed, 120 skipped**.
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts tests/unit/provider-test-contract.test.ts
+```
+
+Exit 0 after the final fragmented-GIF contract assertion: **2/2 files, 161/161 tests passed**.
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts tests/unit/provider-test-contract.test.ts tests/unit/settings-feedback.test.tsx tests/unit/provider-test-result.test.tsx
+```
+
+Fresh final run exit 0: **4/4 files, 181/181 tests passed**.
+
+### Full verification and audits
+
+- First fresh `npm test` attempt was terminated by the host with exit 137 before Vitest produced any file/test result. Process inspection found no surviving Vitest workers; an immediate rerun of the exact command completed normally.
+- `npm test` rerun — exit 0; **35/35 files, 368/368 tests passed**.
+- `npm run typecheck` — exit 0; `tsc --noEmit` emitted no diagnostics.
+- `npm run lint` — exit 0; ESLint emitted no warnings or errors.
+- `npm run build` — exit 0; prebuild metadata check, optimized compilation, TypeScript, page-data collection, **12/12 static pages**, and final optimization completed. Only the pre-existing non-fatal nested-worktree multiple-lockfile workspace-root warning appeared.
+- `git diff --check` — exit 0, no output.
+- Dependency/lockfile diff — empty; no dependency or lockfile changes.
+- Shared browser-path audit — no `Buffer`, `require`, `process`, or `node:` usage in `image-data-verifier.ts` or `provider-test-contract.ts`.
+- Added-line logging/persistence audit — no console/logger, storage, file-write, secret-write, or settings-persistence additions.
+- Leak audit — producer failures remain generic structured `INVALID_RESPONSE`; adversarial tests assert serialized results exclude the raw key, Bearer credential, canonical Base64 candidate, percent-encoded candidate, rejected `b64_json`, and Data URL.
+
+### Exact changed-file list for this third fix cycle
+
+```text
+.superpowers/sdd/progress.md
+.superpowers/sdd/task-6-report.md
+src/modules/settings/image-data-verifier.ts
+src/modules/settings/provider-test.ts
+tests/unit/provider-test-contract.test.ts
+tests/unit/provider-test.test.ts
+```

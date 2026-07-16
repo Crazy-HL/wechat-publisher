@@ -241,14 +241,15 @@ function bytesReflectCredential(bytes: Uint8Array, apiKey: string): boolean {
   if (!apiKey) {
     return false;
   }
-  if (bytesIncludeAny(bytes, credentialCandidates(apiKey))) {
+  const candidates = credentialCandidates(apiKey);
+  if (bytesIncludeAny(bytes, candidates)) {
     return true;
   }
 
   const percentDecoded = percentDecodeBytes(bytes);
   return (
     percentDecoded !== null &&
-    bytesIncludeAny(percentDecoded, [apiKey, `Bearer ${apiKey}`])
+    bytesIncludeAny(percentDecoded, candidates)
   );
 }
 

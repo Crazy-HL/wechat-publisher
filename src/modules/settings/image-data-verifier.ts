@@ -179,6 +179,458 @@ function validPngBitDepth(bitDepth: number, colorType: number): boolean {
   }
 }
 
+const maxPngInflatedBytes = 32 * 1024 * 1024;
+
+type PngScanlinePass = {
+  rows: number;
+  rowBytes: number;
+};
+
+function pngBitsPerPixel(bitDepth: number, colorType: number): number {
+  const channels =
+    colorType === 0 || colorType === 3
+      ? 1
+      : colorType === 2
+        ? 3
+        : colorType === 4
+          ? 2
+          : 4;
+  return bitDepth * channels;
+}
+
+function pngScanlinePasses(
+  width: number,
+  height: number,
+  bitsPerPixel: number,
+  interlace: number,
+): { passes: PngScanlinePass[]; byteLength: number } | null {
+  const patterns =
+    interlace === 0
+      ? [[0, 0, 1, 1] as const]
+      : [
+          [0, 0, 8, 8] as const,
+          [4, 0, 8, 8] as const,
+          [0, 4, 4, 8] as const,
+          [2, 0, 4, 4] as const,
+          [0, 2, 2, 4] as const,
+          [1, 0, 2, 2] as const,
+          [0, 1, 1, 2] as const,
+        ];
+  const passes: PngScanlinePass[] = [];
+  let byteLength = 0;
+  for (const [startX, startY, stepX, stepY] of patterns) {
+    const passWidth =
+      width > startX ? Math.ceil((width - startX) / stepX) : 0;
+    const rows = height > startY ? Math.ceil((height - startY) / stepY) : 0;
+    if (passWidth === 0 || rows === 0) {
+      continue;
+    }
+    const rowBytes = Math.ceil((passWidth * bitsPerPixel) / 8);
+    const passBytes = rows * (1 + rowBytes);
+    if (
+      !Number.isSafeInteger(passBytes) ||
+      passBytes > maxPngInflatedBytes - byteLength
+    ) {
+      return null;
+    }
+    passes.push({ rows, rowBytes });
+    byteLength += passBytes;
+  }
+  return passes.length > 0 ? { passes, byteLength } : null;
+}
+
+class DeflateBitReader {
+  private offset: number;
+  private bitBuffer = 0;
+  private bitCount = 0;
+
+  constructor(
+    private readonly bytes: Uint8Array,
+    start: number,
+    private readonly end: number,
+  ) {
+    this.offset = start;
+  }
+
+  readBits(count: number): number | null {
+    while (this.bitCount < count) {
+      if (this.offset >= this.end) {
+        return null;
+      }
+      this.bitBuffer |= (this.bytes[this.offset] as number) << this.bitCount;
+      this.bitCount += 8;
+      this.offset += 1;
+    }
+    const value = this.bitBuffer & ((1 << count) - 1);
+    this.bitBuffer >>>= count;
+    this.bitCount -= count;
+    return value;
+  }
+
+  alignToByte(): void {
+    const padding = this.bitCount % 8;
+    if (padding > 0) {
+      this.bitBuffer >>>= padding;
+      this.bitCount -= padding;
+    }
+  }
+
+  finished(): boolean {
+    return this.offset === this.end && this.bitBuffer === 0;
+  }
+}
+
+type DeflateHuffmanTree = {
+  tables: Array<Int16Array | null>;
+  maxBits: number;
+};
+
+function reverseBits(value: number, length: number): number {
+  let reversed = 0;
+  for (let index = 0; index < length; index += 1) {
+    reversed = (reversed << 1) | ((value >> index) & 1);
+  }
+  return reversed;
+}
+
+function buildDeflateHuffmanTree(
+  lengths: ArrayLike<number>,
+): DeflateHuffmanTree | null {
+  const counts = new Uint16Array(16);
+  let symbolCount = 0;
+  let maxBits = 0;
+  for (let index = 0; index < lengths.length; index += 1) {
+    const length = lengths[index] as number;
+    if (!Number.isInteger(length) || length < 0 || length > 15) {
+      return null;
+    }
+    if (length > 0) {
+      counts[length] += 1;
+      symbolCount += 1;
+      maxBits = Math.max(maxBits, length);
+    }
+  }
+  if (symbolCount === 0) {
+    return null;
+  }
+
+  let availableCodes = 1;
+  for (let bits = 1; bits <= maxBits; bits += 1) {
+    availableCodes = availableCodes * 2 - (counts[bits] as number);
+    if (availableCodes < 0) {
+      return null;
+    }
+  }
+
+  const nextCodes = new Uint16Array(16);
+  let code = 0;
+  for (let bits = 1; bits <= maxBits; bits += 1) {
+    code = (code + (counts[bits - 1] as number)) << 1;
+    nextCodes[bits] = code;
+  }
+
+  const tables: Array<Int16Array | null> = Array.from(
+    { length: maxBits + 1 },
+    () => null,
+  );
+  for (let symbol = 0; symbol < lengths.length; symbol += 1) {
+    const length = lengths[symbol] as number;
+    if (length === 0) {
+      continue;
+    }
+    const table = tables[length] ?? new Int16Array(1 << length).fill(-1);
+    tables[length] = table;
+    table[reverseBits(nextCodes[length] as number, length)] = symbol;
+    nextCodes[length] += 1;
+  }
+  return { tables, maxBits };
+}
+
+function readDeflateHuffmanSymbol(
+  reader: DeflateBitReader,
+  tree: DeflateHuffmanTree,
+): number | null {
+  let code = 0;
+  for (let length = 1; length <= tree.maxBits; length += 1) {
+    const bit = reader.readBits(1);
+    if (bit === null) {
+      return null;
+    }
+    code |= bit << (length - 1);
+    const symbol = tree.tables[length]?.[code] ?? -1;
+    if (symbol >= 0) {
+      return symbol;
+    }
+  }
+  return null;
+}
+
+const fixedDeflateTrees = (() => {
+  const literalLengths = new Uint8Array(288);
+  literalLengths.fill(8, 0, 144);
+  literalLengths.fill(9, 144, 256);
+  literalLengths.fill(7, 256, 280);
+  literalLengths.fill(8, 280);
+  const distanceLengths = new Uint8Array(32).fill(5);
+  return {
+    literals: buildDeflateHuffmanTree(literalLengths),
+    distances: buildDeflateHuffmanTree(distanceLengths),
+  };
+})();
+
+function readDynamicDeflateTrees(
+  reader: DeflateBitReader,
+): { literals: DeflateHuffmanTree; distances: DeflateHuffmanTree } | null {
+  const literalCountBits = reader.readBits(5);
+  const distanceCountBits = reader.readBits(5);
+  const codeLengthCountBits = reader.readBits(4);
+  if (
+    literalCountBits === null ||
+    distanceCountBits === null ||
+    codeLengthCountBits === null
+  ) {
+    return null;
+  }
+  const literalCount = literalCountBits + 257;
+  const distanceCount = distanceCountBits + 1;
+  const codeLengthCount = codeLengthCountBits + 4;
+  const order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+  const codeLengths = new Uint8Array(19);
+  for (let index = 0; index < codeLengthCount; index += 1) {
+    const length = reader.readBits(3);
+    if (length === null) {
+      return null;
+    }
+    codeLengths[order[index] as number] = length;
+  }
+  const codeLengthTree = buildDeflateHuffmanTree(codeLengths);
+  if (codeLengthTree === null) {
+    return null;
+  }
+
+  const total = literalCount + distanceCount;
+  const lengths: number[] = [];
+  while (lengths.length < total) {
+    const symbol = readDeflateHuffmanSymbol(reader, codeLengthTree);
+    if (symbol === null) {
+      return null;
+    }
+    if (symbol <= 15) {
+      lengths.push(symbol);
+      continue;
+    }
+    const previous = lengths[lengths.length - 1];
+    const extraBits = symbol === 16 ? 2 : symbol === 17 ? 3 : 7;
+    const repeatBase = symbol === 16 ? 3 : symbol === 17 ? 3 : 11;
+    const extra = reader.readBits(extraBits);
+    if (extra === null || (symbol === 16 && previous === undefined)) {
+      return null;
+    }
+    const repeat = repeatBase + extra;
+    if (repeat > total - lengths.length) {
+      return null;
+    }
+    lengths.push(...Array.from({ length: repeat }, () => symbol === 16 ? previous as number : 0));
+  }
+
+  const literalLengths = lengths.slice(0, literalCount);
+  if ((literalLengths[256] ?? 0) === 0) {
+    return null;
+  }
+  const literals = buildDeflateHuffmanTree(literalLengths);
+  const distances = buildDeflateHuffmanTree(lengths.slice(literalCount));
+  return literals && distances ? { literals, distances } : null;
+}
+
+const deflateLengthBases = [
+  3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43,
+  51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+];
+const deflateLengthExtraBits = [
+  0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4,
+  4, 4, 5, 5, 5, 5, 0,
+];
+const deflateDistanceBases = [
+  1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385,
+  513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385,
+  24577,
+];
+const deflateDistanceExtraBits = [
+  0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9,
+  10, 10, 11, 11, 12, 12, 13, 13,
+];
+
+function validatePngZlib(
+  bytes: Uint8Array,
+  scanlines: { passes: PngScanlinePass[]; byteLength: number },
+): boolean {
+  if (bytes.length < 6) {
+    return false;
+  }
+  const cmf = bytes[0] as number;
+  const flg = bytes[1] as number;
+  if (
+    (cmf & 0x0f) !== 8 ||
+    (cmf >> 4) > 7 ||
+    ((cmf << 8) | flg) % 31 !== 0 ||
+    (flg & 0x20) !== 0
+  ) {
+    return false;
+  }
+
+  const reader = new DeflateBitReader(bytes, 2, bytes.length - 4);
+  const history = new Uint8Array(32_768);
+  let outputCount = 0;
+  let passIndex = 0;
+  let rowsRemaining = scanlines.passes[0]?.rows ?? 0;
+  let rowBytesRemaining = 0;
+  let expectingFilter = true;
+  let adlerA = 1;
+  let adlerB = 0;
+  const advancePass = () => {
+    while (rowsRemaining === 0 && passIndex + 1 < scanlines.passes.length) {
+      passIndex += 1;
+      rowsRemaining = (scanlines.passes[passIndex] as PngScanlinePass).rows;
+    }
+  };
+  const emit = (byte: number): boolean => {
+    if (outputCount >= scanlines.byteLength || rowsRemaining === 0) {
+      return false;
+    }
+    if (expectingFilter) {
+      if (byte > 4) {
+        return false;
+      }
+      rowBytesRemaining = (
+        scanlines.passes[passIndex] as PngScanlinePass
+      ).rowBytes;
+      expectingFilter = false;
+    } else {
+      rowBytesRemaining -= 1;
+      if (rowBytesRemaining === 0) {
+        rowsRemaining -= 1;
+        expectingFilter = true;
+        advancePass();
+      }
+    }
+    history[outputCount & 0x7fff] = byte;
+    outputCount += 1;
+    adlerA = (adlerA + byte) % 65_521;
+    adlerB = (adlerB + adlerA) % 65_521;
+    return true;
+  };
+
+  let finalBlock = false;
+  let operations = 0;
+  while (!finalBlock) {
+    const final = reader.readBits(1);
+    const blockType = reader.readBits(2);
+    if (final === null || blockType === null || blockType === 3) {
+      return false;
+    }
+    finalBlock = final === 1;
+    if (blockType === 0) {
+      reader.alignToByte();
+      const length = reader.readBits(16);
+      const inverseLength = reader.readBits(16);
+      if (
+        length === null ||
+        inverseLength === null ||
+        (length ^ 0xffff) !== inverseLength
+      ) {
+        return false;
+      }
+      for (let index = 0; index < length; index += 1) {
+        const byte = reader.readBits(8);
+        if (byte === null || !emit(byte)) {
+          return false;
+        }
+      }
+      continue;
+    }
+
+    const trees =
+      blockType === 1
+        ? fixedDeflateTrees.literals && fixedDeflateTrees.distances
+          ? {
+              literals: fixedDeflateTrees.literals,
+              distances: fixedDeflateTrees.distances,
+            }
+          : null
+        : readDynamicDeflateTrees(reader);
+    if (trees === null) {
+      return false;
+    }
+    while (true) {
+      operations += 1;
+      if (operations > maxPngInflatedBytes) {
+        return false;
+      }
+      const symbol = readDeflateHuffmanSymbol(reader, trees.literals);
+      if (symbol === null) {
+        return false;
+      }
+      if (symbol < 256) {
+        if (!emit(symbol)) {
+          return false;
+        }
+        continue;
+      }
+      if (symbol === 256) {
+        break;
+      }
+      const lengthIndex = symbol - 257;
+      if (lengthIndex < 0 || lengthIndex >= deflateLengthBases.length) {
+        return false;
+      }
+      const lengthExtra = reader.readBits(
+        deflateLengthExtraBits[lengthIndex] as number,
+      );
+      if (lengthExtra === null) {
+        return false;
+      }
+      const distanceSymbol = readDeflateHuffmanSymbol(reader, trees.distances);
+      if (
+        distanceSymbol === null ||
+        distanceSymbol >= deflateDistanceBases.length
+      ) {
+        return false;
+      }
+      const distanceExtra = reader.readBits(
+        deflateDistanceExtraBits[distanceSymbol] as number,
+      );
+      if (distanceExtra === null) {
+        return false;
+      }
+      const length = (deflateLengthBases[lengthIndex] as number) + lengthExtra;
+      const distance =
+        (deflateDistanceBases[distanceSymbol] as number) + distanceExtra;
+      if (distance > Math.min(outputCount, history.length)) {
+        return false;
+      }
+      for (let index = 0; index < length; index += 1) {
+        const byte = history[(outputCount - distance) & 0x7fff] as number;
+        if (!emit(byte)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  const expectedAdler =
+    ((bytes[bytes.length - 4] as number) << 24) |
+    ((bytes[bytes.length - 3] as number) << 16) |
+    ((bytes[bytes.length - 2] as number) << 8) |
+    (bytes[bytes.length - 1] as number);
+  return (
+    reader.finished() &&
+    outputCount === scanlines.byteLength &&
+    rowsRemaining === 0 &&
+    expectingFilter &&
+    (((adlerB << 16) | adlerA) >>> 0) === (expectedAdler >>> 0)
+  );
+}
+
 function verifyPng(bytes: Uint8Array): VerifiedRasterImage | null {
   const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
   if (!startsWith(bytes, signature)) {
@@ -191,12 +643,13 @@ function verifyPng(bytes: Uint8Array): VerifiedRasterImage | null {
   let height = 0;
   let bitDepth = 0;
   let colorType = 0;
+  let interlace = 0;
   let sawHeader = false;
   let sawPalette = false;
   let sawImageData = false;
   let endedImageData = false;
   let imageDataLength = 0;
-  const zlibPrefix: number[] = [];
+  const imageDataRanges: Array<{ start: number; end: number }> = [];
 
   while (offset + 12 <= bytes.length) {
     const length = view.getUint32(offset);
@@ -236,13 +689,14 @@ function verifyPng(bytes: Uint8Array): VerifiedRasterImage | null {
       height = view.getUint32(dataOffset + 4);
       bitDepth = bytes[dataOffset + 8] as number;
       colorType = bytes[dataOffset + 9] as number;
+      interlace = bytes[dataOffset + 12] as number;
       if (
         !validDimensions(width, height) ||
         !validPngBitDepth(bitDepth, colorType) ||
         bytes[dataOffset + 10] !== 0 ||
         bytes[dataOffset + 11] !== 0 ||
-        ((bytes[dataOffset + 12] as number) !== 0 &&
-          (bytes[dataOffset + 12] as number) !== 1)
+        interlace !== 0 &&
+          interlace !== 1
       ) {
         return null;
       }
@@ -269,13 +723,7 @@ function verifyPng(bytes: Uint8Array): VerifiedRasterImage | null {
       }
       sawImageData = true;
       imageDataLength += length;
-      for (
-        let dataIndex = dataOffset;
-        dataIndex < dataEnd && zlibPrefix.length < 3;
-        dataIndex += 1
-      ) {
-        zlibPrefix.push(bytes[dataIndex] as number);
-      }
+      imageDataRanges.push({ start: dataOffset, end: dataEnd });
     } else {
       if (sawImageData) {
         endedImageData = true;
@@ -286,21 +734,27 @@ function verifyPng(bytes: Uint8Array): VerifiedRasterImage | null {
           !sawImageData ||
           (colorType === 3 && !sawPalette) ||
           chunkEnd !== bytes.length ||
-          imageDataLength < 7 ||
-          zlibPrefix.length < 3
+          imageDataLength < 6
         ) {
           return null;
         }
-        const cmf = zlibPrefix[0] as number;
-        const flg = zlibPrefix[1] as number;
-        const firstDeflateByte = zlibPrefix[2] as number;
-        if (
-          (cmf & 0x0f) !== 8 ||
-          (cmf >> 4) > 7 ||
-          ((cmf << 8) | flg) % 31 !== 0 ||
-          (flg & 0x20) !== 0 ||
-          ((firstDeflateByte >> 1) & 0x03) === 0x03
-        ) {
+        const scanlines = pngScanlinePasses(
+          width,
+          height,
+          pngBitsPerPixel(bitDepth, colorType),
+          interlace,
+        );
+        if (scanlines === null) {
+          return null;
+        }
+        const imageData = new Uint8Array(imageDataLength);
+        let imageDataOffset = 0;
+        for (const range of imageDataRanges) {
+          const data = bytes.subarray(range.start, range.end);
+          imageData.set(data, imageDataOffset);
+          imageDataOffset += data.length;
+        }
+        if (!validatePngZlib(imageData, scanlines)) {
           return null;
         }
         return { mime: "image/png", width, height };
@@ -320,6 +774,71 @@ function isJpegStartOfFrame(marker: number): boolean {
   );
 }
 
+function parseJpegQuantizationTables(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  tables: Uint8Array,
+): boolean {
+  let offset = start;
+  while (offset < end) {
+    const specification = bytes[offset] as number;
+    offset += 1;
+    const precision = specification >> 4;
+    const tableId = specification & 0x0f;
+    if (precision > 1 || tableId > 3) {
+      return false;
+    }
+    const byteLength = 64 * (precision + 1);
+    if (byteLength > end - offset) {
+      return false;
+    }
+    tables[tableId] = 1;
+    offset += byteLength;
+  }
+  return offset === end;
+}
+
+function parseJpegHuffmanTables(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  dcTables: Uint8Array,
+  acTables: Uint8Array,
+): boolean {
+  let offset = start;
+  while (offset < end) {
+    const specification = bytes[offset] as number;
+    offset += 1;
+    const tableClass = specification >> 4;
+    const tableId = specification & 0x0f;
+    if (tableClass > 1 || tableId > 3 || offset + 16 > end) {
+      return false;
+    }
+    let symbolCount = 0;
+    let availableCodes = 1;
+    for (let index = 0; index < 16; index += 1) {
+      const count = bytes[offset + index] as number;
+      symbolCount += count;
+      availableCodes = availableCodes * 2 - count;
+      if (availableCodes < 0) {
+        return false;
+      }
+    }
+    offset += 16;
+    if (symbolCount === 0 || symbolCount > end - offset) {
+      return false;
+    }
+    if (tableClass === 0) {
+      dcTables[tableId] = 1;
+    } else {
+      acTables[tableId] = 1;
+    }
+    offset += symbolCount;
+  }
+  return offset === end;
+}
+
 function verifyJpeg(bytes: Uint8Array): VerifiedRasterImage | null {
   if (!startsWith(bytes, [0xff, 0xd8])) {
     return null;
@@ -330,7 +849,10 @@ function verifyJpeg(bytes: Uint8Array): VerifiedRasterImage | null {
   let width = 0;
   let height = 0;
   let frameMarker = 0;
-  let frameComponents: Set<number> | null = null;
+  let frameComponents: Map<number, number> | null = null;
+  const quantizationTables = new Uint8Array(4);
+  const dcHuffmanTables = new Uint8Array(4);
+  const acHuffmanTables = new Uint8Array(4);
   let sawScan = false;
   let sawEntropy = false;
   let pendingMarker: number | null = null;
@@ -375,6 +897,31 @@ function verifyJpeg(bytes: Uint8Array): VerifiedRasterImage | null {
     }
     const dataOffset = offset + 2;
     const dataLength = segmentLength - 2;
+    const dataEnd = dataOffset + dataLength;
+
+    if (
+      marker === 0xdb &&
+      !parseJpegQuantizationTables(
+        bytes,
+        dataOffset,
+        dataEnd,
+        quantizationTables,
+      )
+    ) {
+      return null;
+    }
+    if (
+      marker === 0xc4 &&
+      !parseJpegHuffmanTables(
+        bytes,
+        dataOffset,
+        dataEnd,
+        dcHuffmanTables,
+        acHuffmanTables,
+      )
+    ) {
+      return null;
+    }
 
     if (isJpegStartOfFrame(marker)) {
       if (frameComponents !== null || dataLength < 6) {
@@ -393,7 +940,7 @@ function verifyJpeg(bytes: Uint8Array): VerifiedRasterImage | null {
       ) {
         return null;
       }
-      const components = new Set<number>();
+      const components = new Map<number, number>();
       for (let index = 0; index < componentCount; index += 1) {
         const componentOffset = dataOffset + 6 + 3 * index;
         const id = bytes[componentOffset] as number;
@@ -411,7 +958,7 @@ function verifyJpeg(bytes: Uint8Array): VerifiedRasterImage | null {
         ) {
           return null;
         }
-        components.add(id);
+        components.set(id, table);
       }
       frameMarker = marker;
       frameComponents = components;
@@ -434,11 +981,18 @@ function verifyJpeg(bytes: Uint8Array): VerifiedRasterImage | null {
         const componentOffset = dataOffset + 1 + 2 * index;
         const id = bytes[componentOffset] as number;
         const tables = bytes[componentOffset + 1] as number;
+        const dcTable = tables >> 4;
+        const acTable = tables & 0x0f;
+        const quantizationTable = frameComponents.get(id);
         if (
           !frameComponents.has(id) ||
           scanComponents.has(id) ||
-          (tables >> 4) > 3 ||
-          (tables & 0x0f) > 3
+          dcTable > 3 ||
+          acTable > 3 ||
+          quantizationTable === undefined ||
+          quantizationTables[quantizationTable] !== 1 ||
+          dcHuffmanTables[dcTable] !== 1 ||
+          acHuffmanTables[acTable] !== 1
         ) {
           return null;
         }
@@ -522,7 +1076,7 @@ function verifyWebpLossy(
     ((frameTag >> 1) & 0x07) > 3 ||
     ((frameTag >> 4) & 1) !== 1 ||
     partitionLength === 0 ||
-    partitionLength > bytes.length - 10 ||
+    partitionLength >= bytes.length - 10 ||
     !validDimensions(width, height)
   ) {
     return null;
@@ -533,7 +1087,9 @@ function verifyWebpLossy(
 function verifyWebpLossless(
   bytes: Uint8Array,
 ): { width: number; height: number } | null {
-  if (bytes.length <= 5 || bytes[0] !== 0x2f || ((bytes[4] as number) >> 5) !== 0) {
+  // Full VP8L entropy decoding is intentionally out of scope; reject tiny,
+  // non-credible payloads rather than treating a frame header as an image.
+  if (bytes.length < 10 || bytes[0] !== 0x2f || ((bytes[4] as number) >> 5) !== 0) {
     return null;
   }
   const width =
@@ -624,62 +1180,113 @@ function verifyWebp(bytes: Uint8Array): VerifiedRasterImage | null {
   return { mime: "image/webp", ...dimensions };
 }
 
-type GifSubBlocks = {
-  nextOffset: number;
-  ranges: Array<{ start: number; end: number }>;
-  byteLength: number;
+const maxGifWorkItems = 8_192;
+const maxGifLzwCodes = 1_000_000;
+
+type GifWorkBudget = {
+  remaining: number;
 };
 
-function readGifSubBlocks(bytes: Uint8Array, start: number): GifSubBlocks | null {
-  const ranges: GifSubBlocks["ranges"] = [];
-  let byteLength = 0;
+function consumeGifWork(budget: GifWorkBudget): boolean {
+  if (budget.remaining <= 0) {
+    return false;
+  }
+  budget.remaining -= 1;
+  return true;
+}
+
+function skipGifSubBlocks(
+  bytes: Uint8Array,
+  start: number,
+  budget: GifWorkBudget,
+): number | null {
   let offset = start;
   while (offset < bytes.length) {
+    if (!consumeGifWork(budget)) {
+      return null;
+    }
     const length = bytes[offset] as number;
     offset += 1;
     if (length === 0) {
-      return { nextOffset: offset, ranges, byteLength };
+      return offset;
     }
     if (length > bytes.length - offset) {
       return null;
     }
-    ranges.push({ start: offset, end: offset + length });
-    byteLength += length;
     offset += length;
   }
   return null;
 }
 
-function verifyGifLzw(
-  bytes: Uint8Array,
-  ranges: GifSubBlocks["ranges"],
-  byteLength: number,
-  minimumCodeSize: number,
-): boolean {
-  if (byteLength === 0) {
-    return false;
+type GifSubBlockCursor = {
+  bytes: Uint8Array;
+  offset: number;
+  blockRemaining: number;
+  ended: boolean;
+  invalid: boolean;
+  budget: GifWorkBudget;
+};
+
+function readGifSubBlockByte(cursor: GifSubBlockCursor): number | null {
+  while (cursor.blockRemaining === 0) {
+    if (cursor.ended || cursor.offset >= cursor.bytes.length) {
+      return null;
+    }
+    if (!consumeGifWork(cursor.budget)) {
+      cursor.invalid = true;
+      return null;
+    }
+    const length = cursor.bytes[cursor.offset] as number;
+    cursor.offset += 1;
+    if (length === 0) {
+      cursor.ended = true;
+      return null;
+    }
+    if (length > cursor.bytes.length - cursor.offset) {
+      cursor.invalid = true;
+      return null;
+    }
+    cursor.blockRemaining = length;
   }
 
-  let rangeIndex = 0;
-  let byteOffset = ranges[0]?.start ?? 0;
+  const byte = cursor.bytes[cursor.offset] as number;
+  cursor.offset += 1;
+  cursor.blockRemaining -= 1;
+  return byte;
+}
+
+function finishGifSubBlocks(cursor: GifSubBlockCursor): number | null {
+  if (cursor.invalid) {
+    return null;
+  }
+  cursor.offset += cursor.blockRemaining;
+  cursor.blockRemaining = 0;
+  if (cursor.ended) {
+    return cursor.offset;
+  }
+  return skipGifSubBlocks(cursor.bytes, cursor.offset, cursor.budget);
+}
+
+function verifyGifLzw(
+  bytes: Uint8Array,
+  start: number,
+  minimumCodeSize: number,
+  requiredPixels: number,
+  budget: GifWorkBudget,
+): number | null {
+  const cursor: GifSubBlockCursor = {
+    bytes,
+    offset: start,
+    blockRemaining: 0,
+    ended: false,
+    invalid: false,
+    budget,
+  };
   let bitBuffer = 0;
   let bitCount = 0;
-  const readByte = (): number | null => {
-    while (rangeIndex < ranges.length) {
-      const range = ranges[rangeIndex] as { start: number; end: number };
-      if (byteOffset < range.end) {
-        const value = bytes[byteOffset] as number;
-        byteOffset += 1;
-        return value;
-      }
-      rangeIndex += 1;
-      byteOffset = ranges[rangeIndex]?.start ?? 0;
-    }
-    return null;
-  };
   const readCode = (size: number): number | null => {
     while (bitCount < size) {
-      const byte = readByte();
+      const byte = readGifSubBlockByte(cursor);
       if (byte === null) {
         return null;
       }
@@ -694,25 +1301,29 @@ function verifyGifLzw(
 
   const clearCode = 1 << minimumCodeSize;
   const endCode = clearCode + 1;
+  const outputLengths = new Uint32Array(4_096);
+  outputLengths.fill(1, 0, clearCode);
   let codeSize = minimumCodeSize + 1;
   let nextCode = endCode + 1;
   let previousCode: number | null = null;
+  let decodedPixels = 0;
   let sawData = false;
   let expectFirstDataCode = false;
 
-  while (true) {
+  for (let work = 0; work < maxGifLzwCodes; work += 1) {
     const code = readCode(codeSize);
     if (code === null) {
-      return false;
+      return null;
     }
     if (!sawData && previousCode === null && !expectFirstDataCode) {
       if (code !== clearCode) {
-        return false;
+        return null;
       }
       expectFirstDataCode = true;
       continue;
     }
     if (code === clearCode) {
+      outputLengths.fill(0, clearCode);
       codeSize = minimumCodeSize + 1;
       nextCode = endCode + 1;
       previousCode = null;
@@ -720,20 +1331,40 @@ function verifyGifLzw(
       continue;
     }
     if (code === endCode) {
-      return sawData && previousCode !== null;
+      return sawData &&
+        previousCode !== null &&
+        decodedPixels === requiredPixels
+        ? finishGifSubBlocks(cursor)
+        : null;
     }
     if (expectFirstDataCode) {
-      if (code >= clearCode) {
-        return false;
+      if (code >= clearCode || decodedPixels >= requiredPixels) {
+        return null;
       }
+      decodedPixels += 1;
       sawData = true;
       previousCode = code;
       expectFirstDataCode = false;
       continue;
     }
-    if (previousCode === null || code > nextCode || nextCode >= 4096) {
-      return false;
+    if (previousCode === null || code > nextCode || nextCode >= 4_096) {
+      return null;
     }
+
+    const previousLength = outputLengths[previousCode] as number;
+    const outputLength =
+      code === nextCode
+        ? previousLength + 1
+        : (outputLengths[code] as number);
+    if (
+      previousLength === 0 ||
+      outputLength === 0 ||
+      outputLength > requiredPixels - decodedPixels
+    ) {
+      return null;
+    }
+    decodedPixels += outputLength;
+    outputLengths[nextCode] = previousLength + 1;
     nextCode += 1;
     if (nextCode === 1 << codeSize && codeSize < 12) {
       codeSize += 1;
@@ -741,6 +1372,7 @@ function verifyGifLzw(
     sawData = true;
     previousCode = code;
   }
+  return null;
 }
 
 function verifyGif(bytes: Uint8Array): VerifiedRasterImage | null {
@@ -759,9 +1391,10 @@ function verifyGif(bytes: Uint8Array): VerifiedRasterImage | null {
   }
 
   const packed = bytes[10] as number;
+  const hasGlobalColorTable = (packed & 0x80) !== 0;
   const globalColorTableSize = 2 ** ((packed & 0x07) + 1);
   let offset = 13;
-  if ((packed & 0x80) !== 0) {
+  if (hasGlobalColorTable) {
     if ((bytes[11] as number) >= globalColorTableSize) {
       return null;
     }
@@ -771,8 +1404,12 @@ function verifyGif(bytes: Uint8Array): VerifiedRasterImage | null {
     return null;
   }
 
+  const budget: GifWorkBudget = { remaining: maxGifWorkItems };
   let sawImage = false;
   while (offset < bytes.length) {
+    if (!consumeGifWork(budget)) {
+      return null;
+    }
     const blockType = bytes[offset] as number;
     offset += 1;
     if (blockType === 0x3b) {
@@ -785,11 +1422,11 @@ function verifyGif(bytes: Uint8Array): VerifiedRasterImage | null {
         return null;
       }
       offset += 1;
-      const subBlocks = readGifSubBlocks(bytes, offset);
-      if (subBlocks === null) {
+      const nextOffset = skipGifSubBlocks(bytes, offset, budget);
+      if (nextOffset === null) {
         return null;
       }
-      offset = subBlocks.nextOffset;
+      offset = nextOffset;
       continue;
     }
     if (blockType !== 0x2c || offset + 9 > bytes.length) {
@@ -804,12 +1441,17 @@ function verifyGif(bytes: Uint8Array): VerifiedRasterImage | null {
     if (
       !validDimensions(imageWidth, imageHeight) ||
       left + imageWidth > width ||
-      top + imageHeight > height
+      top + imageHeight > height ||
+      (imagePacked & 0x18) !== 0
     ) {
       return null;
     }
     offset += 9;
-    if ((imagePacked & 0x80) !== 0) {
+    const hasLocalColorTable = (imagePacked & 0x80) !== 0;
+    if (!hasGlobalColorTable && !hasLocalColorTable) {
+      return null;
+    }
+    if (hasLocalColorTable) {
       offset += 3 * 2 ** ((imagePacked & 0x07) + 1);
     }
     if (offset >= bytes.length) {
@@ -821,24 +1463,21 @@ function verifyGif(bytes: Uint8Array): VerifiedRasterImage | null {
     if (minimumCodeSize < 2 || minimumCodeSize > 8) {
       return null;
     }
-    const subBlocks = readGifSubBlocks(bytes, offset);
-    if (
-      subBlocks === null ||
-      !verifyGifLzw(
-        bytes,
-        subBlocks.ranges,
-        subBlocks.byteLength,
-        minimumCodeSize,
-      )
-    ) {
+    const nextOffset = verifyGifLzw(
+      bytes,
+      offset,
+      minimumCodeSize,
+      imageWidth * imageHeight,
+      budget,
+    );
+    if (nextOffset === null) {
       return null;
     }
-    offset = subBlocks.nextOffset;
+    offset = nextOffset;
     sawImage = true;
   }
   return null;
 }
-
 export function verifyRasterImage(
   bytes: Uint8Array,
 ): VerifiedRasterImage | null {

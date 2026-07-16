@@ -55,3 +55,13 @@ src/modules/settings/provider-test.ts
 tests/unit/provider-test-contract.test.ts
 tests/unit/provider-test.test.ts
 ```
+
+---
+
+## Senior re-review third fix cycle — 2026-07-16
+
+- Root causes verified: the post-percent-decoding image-byte branch scanned only literal key/Bearer rather than all credential candidates; the shared verifier accepted incomplete zlib/JPEG tableless scans/minimal VP8 or VP8L/GIF streams; GIF subblock range objects amplified fragmented-input memory.
+- RED: fully percent-encoded canonical focus **2 failed/124 skipped**; mixed-percent-encoded canonical focus **2 failed/124 skipped**; producer minimally-wrapped focus **6 failed/7 passed/113 skipped**; contract minimally-wrapped/work-budget focus **7 failed/27 skipped**; producer fragmented-GIF focus **1 failed/2 passed/123 skipped**.
+- GREEN: encoded-credential focus **4 passed/122 skipped**; producer codec focus **13 passed/113 skipped**; contract codec/budget focus **7 passed/27 skipped**; GIF fragmented/budget focus **6 passed/120 skipped**; combined provider/contract **161/161**; focused provider/contract/UI **181/181**.
+- Full verification: first fresh `npm test` was host-killed with exit 137 before any result; immediate exact rerun passed **35/35 files, 368/368 tests**. Typecheck, warning-free lint, production build (**12/12 static pages**), diff check, dependency/lockfile audit, browser-path Node-API audit, logging/persistence audit, and leak audit all passed. The existing nested-worktree multiple-lockfile build warning remained non-fatal.
+- Changed files: `.superpowers/sdd/progress.md`, `.superpowers/sdd/task-6-report.md`, `src/modules/settings/image-data-verifier.ts`, `src/modules/settings/provider-test.ts`, `tests/unit/provider-test-contract.test.ts`, `tests/unit/provider-test.test.ts`.
