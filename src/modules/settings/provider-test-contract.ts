@@ -115,7 +115,8 @@ const imageDataUrlSchema = z
 
 function hasAtMostCodePoints(value: string, maximum: number): boolean {
   let count = 0;
-  for (const _codePoint of value) {
+  const codePoints = value[Symbol.iterator]();
+  while (!codePoints.next().done) {
     count += 1;
     if (count > maximum) {
       return false;
