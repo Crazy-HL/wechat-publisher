@@ -371,7 +371,7 @@ export function createWorkflowRepository(database: AppDatabase) {
       steps: WorkflowRunStep[],
     ): Promise<WorkflowRunWithSteps> {
       sqlite.transaction(() => {
-        sqlite
+        const runResult = sqlite
           .prepare(
             `update workflow_runs set
                template_id = ?,
@@ -405,6 +405,9 @@ export function createWorkflowRepository(database: AppDatabase) {
             run.updatedAt.getTime(),
             run.id,
           );
+        if (runResult.changes !== 1) {
+          throw new Error(`Failed to update workflow run ${run.id}`);
+        }
 
         const updateStep = sqlite.prepare(
           `update workflow_run_steps set
@@ -422,12 +425,12 @@ export function createWorkflowRepository(database: AppDatabase) {
              output_json = ?,
              created_at = ?,
              updated_at = ?
-           where id = ?`,
+           where id = ? and run_id = ?`,
         );
 
         for (const step of steps) {
-          updateStep.run(
-            step.runId,
+          const stepResult = updateStep.run(
+            run.id,
             step.stepKey,
             step.name,
             step.type,
@@ -442,7 +445,11 @@ export function createWorkflowRepository(database: AppDatabase) {
             step.createdAt.getTime(),
             step.updatedAt.getTime(),
             step.id,
+            run.id,
           );
+          if (stepResult.changes !== 1) {
+            throw new Error(`Failed to update workflow run step ${step.id}`);
+          }
         }
       })();
 
