@@ -72,6 +72,53 @@ function pngChunk(type: string, data: Uint8Array): Buffer {
   return chunk;
 }
 
+const pngIdatChunkWorkBudget = 4_096;
+const fragmentedPngWidth = 4_085;
+
+function adler32(bytes: Uint8Array): number {
+  let a = 1;
+  let b = 0;
+  for (const byte of bytes) {
+    a = (a + byte) % 65_521;
+    b = (b + a) % 65_521;
+  }
+  return ((b << 16) | a) >>> 0;
+}
+
+function pngWithFragmentedIdat(idatChunks: number): Buffer {
+  const scanline = Buffer.alloc(fragmentedPngWidth + 1);
+  const zlib = Buffer.alloc(2 + 5 + scanline.length + 4);
+  zlib.set([0x78, 0x01, 0x01], 0);
+  zlib.writeUInt16LE(scanline.length, 3);
+  zlib.writeUInt16LE(scanline.length ^ 0xffff, 5);
+  scanline.copy(zlib, 7);
+  zlib.writeUInt32BE(adler32(scanline), zlib.length - 4);
+
+  if (idatChunks < 1 || idatChunks > zlib.length) {
+    throw new RangeError("Invalid IDAT chunk count");
+  }
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(fragmentedPngWidth, 0);
+  ihdr.writeUInt32BE(1, 4);
+  ihdr.set([8, 0, 0, 0, 0], 8);
+
+  const chunks: Buffer[] = [];
+  let offset = 0;
+  for (let remainingChunks = idatChunks; remainingChunks > 0; remainingChunks -= 1) {
+    const length = Math.ceil((zlib.length - offset) / remainingChunks);
+    chunks.push(pngChunk("IDAT", zlib.subarray(offset, offset + length)));
+    offset += length;
+  }
+
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr),
+    ...chunks,
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
 function pngWithTruncatedStoredDeflate(): Buffer {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(1, 0);
@@ -219,6 +266,51 @@ describe("provider test result contract", () => {
       preview: { source: "url", src },
     });
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("accepts a valid PNG whose IDAT stream is reasonably fragmented", () => {
+    const bytes = pngWithFragmentedIdat(64);
+    const value = imageResult({
+      source: "data-url",
+      src: `data:image/png;base64,${bytes.toString("base64")}`,
+      width: fragmentedPngWidth,
+      height: 1,
+    });
+
+    expect(parseProviderTestResult(value)).toEqual(value);
+  });
+
+  it("rejects a valid PNG exceeding the bounded IDAT chunk work budget", () => {
+    const bytes = pngWithFragmentedIdat(pngIdatChunkWorkBudget + 1);
+    expect(
+      parseProviderTestResult(
+        imageResult({
+          source: "data-url",
+          src: `data:image/png;base64,${bytes.toString("base64")}`,
+          width: fragmentedPngWidth,
+          height: 1,
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it("rejects a malformed over-budget PNG deterministically without throwing", () => {
+    const bytes = pngWithFragmentedIdat(pngIdatChunkWorkBudget + 1).subarray(
+      0,
+      -6,
+    );
+    const parse = () =>
+      parseProviderTestResult(
+        imageResult({
+          source: "data-url",
+          src: `data:image/png;base64,${bytes.toString("base64")}`,
+          width: fragmentedPngWidth,
+          height: 1,
+        }),
+      );
+
+    expect(parse).not.toThrow();
+    expect(parse()).toBeNull();
   });
 
   it.each([

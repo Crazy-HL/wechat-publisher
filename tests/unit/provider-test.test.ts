@@ -102,6 +102,53 @@ function pngWithInvalidOneByteIdat(): Buffer {
   ]);
 }
 
+const pngIdatChunkWorkBudget = 4_096;
+const fragmentedPngWidth = 4_085;
+
+function adler32(bytes: Uint8Array): number {
+  let a = 1;
+  let b = 0;
+  for (const byte of bytes) {
+    a = (a + byte) % 65_521;
+    b = (b + a) % 65_521;
+  }
+  return ((b << 16) | a) >>> 0;
+}
+
+function pngWithFragmentedIdat(idatChunks: number): Buffer {
+  const scanline = Buffer.alloc(fragmentedPngWidth + 1);
+  const zlib = Buffer.alloc(2 + 5 + scanline.length + 4);
+  zlib.set([0x78, 0x01, 0x01], 0);
+  zlib.writeUInt16LE(scanline.length, 3);
+  zlib.writeUInt16LE(scanline.length ^ 0xffff, 5);
+  scanline.copy(zlib, 7);
+  zlib.writeUInt32BE(adler32(scanline), zlib.length - 4);
+
+  if (idatChunks < 1 || idatChunks > zlib.length) {
+    throw new RangeError("Invalid IDAT chunk count");
+  }
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(fragmentedPngWidth, 0);
+  ihdr.writeUInt32BE(1, 4);
+  ihdr.set([8, 0, 0, 0, 0], 8);
+
+  const chunks: Buffer[] = [];
+  let offset = 0;
+  for (let remainingChunks = idatChunks; remainingChunks > 0; remainingChunks -= 1) {
+    const length = Math.ceil((zlib.length - offset) / remainingChunks);
+    chunks.push(pngChunk("IDAT", zlib.subarray(offset, offset + length)));
+    offset += length;
+  }
+
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr),
+    ...chunks,
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
 function pngWithTruncatedStoredDeflate(): Buffer {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(1, 0);
@@ -1208,6 +1255,63 @@ describe("provider connection probes", () => {
     expect(parseProviderTestResult(result)).toEqual(result);
     },
   );
+
+  it("accepts a valid PNG whose IDAT stream is reasonably fragmented", async () => {
+    const bytes = pngWithFragmentedIdat(64);
+    const b64Json = bytes.toString("base64");
+    const result = await testImageProvider(
+      {
+        baseUrl: "https://images.example.test/v1",
+        apiKey: "fragmented-png-secret",
+        model: "image-model",
+        size: "256x256",
+        quality: "standard",
+        timeoutMs: 5000,
+      },
+      vi.fn().mockResolvedValue(jsonResponse({ data: [{ b64_json: b64Json }] })),
+    );
+
+    expect(result).toMatchObject({
+      ok: true,
+      kind: "image",
+      preview: {
+        source: "data-url",
+        width: fragmentedPngWidth,
+        height: 1,
+      },
+    });
+    expect(parseProviderTestResult(result)).toEqual(result);
+  });
+
+  it("rejects a valid PNG exceeding the bounded IDAT chunk work budget", async () => {
+    const apiKey = "over-budget-png-secret";
+    const bytes = pngWithFragmentedIdat(pngIdatChunkWorkBudget + 1);
+    const b64Json = bytes.toString("base64");
+    const dataUrl = `data:image/png;base64,${b64Json}`;
+    const result = await testImageProvider(
+      {
+        baseUrl: "https://images.example.test/v1",
+        apiKey,
+        model: "image-model",
+        size: "256x256",
+        quality: "standard",
+        timeoutMs: 5000,
+      },
+      vi.fn().mockResolvedValue(jsonResponse({ data: [{ b64_json: b64Json }] })),
+    );
+
+    expect(result).toMatchObject({
+      ok: false,
+      kind: "image",
+      model: "image-model",
+      code: "INVALID_RESPONSE",
+    });
+    expect(parseProviderTestResult(result)).toEqual(result);
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain(apiKey);
+    expect(serialized).not.toContain(b64Json);
+    expect(serialized).not.toContain(dataUrl);
+  });
 
   it.each([
     {

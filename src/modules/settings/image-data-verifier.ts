@@ -180,6 +180,8 @@ function validPngBitDepth(bitDepth: number, colorType: number): boolean {
 }
 
 const maxPngInflatedBytes = 32 * 1024 * 1024;
+const maxPngIdatChunks = 4_096;
+const maxPngChunkWorkItems = maxPngIdatChunks + 2;
 
 type PngScanlinePass = {
   rows: number;
@@ -649,9 +651,15 @@ function verifyPng(bytes: Uint8Array): VerifiedRasterImage | null {
   let sawImageData = false;
   let endedImageData = false;
   let imageDataLength = 0;
-  const imageDataRanges: Array<{ start: number; end: number }> = [];
+  let imageDataChunks = 0;
+  let chunkWorkItems = 0;
+  const imageDataRanges: number[] = [];
 
   while (offset + 12 <= bytes.length) {
+    chunkWorkItems += 1;
+    if (chunkWorkItems > maxPngChunkWorkItems) {
+      return null;
+    }
     const length = view.getUint32(offset);
     if (length > bytes.length - offset - 12) {
       return null;
@@ -662,6 +670,13 @@ function verifyPng(bytes: Uint8Array): VerifiedRasterImage | null {
     const chunkEnd = dataEnd + 4;
     if (!isPngChunkType(bytes, typeOffset)) {
       return null;
+    }
+    const imageDataChunk = asciiEquals(bytes, typeOffset, "IDAT");
+    if (imageDataChunk) {
+      imageDataChunks += 1;
+      if (imageDataChunks > maxPngIdatChunks) {
+        return null;
+      }
     }
 
     const critical = ((bytes[typeOffset] as number) & 0x20) === 0;
@@ -717,13 +732,13 @@ function verifyPng(bytes: Uint8Array): VerifiedRasterImage | null {
         return null;
       }
       sawPalette = true;
-    } else if (asciiEquals(bytes, typeOffset, "IDAT")) {
+    } else if (imageDataChunk) {
       if (endedImageData || length === 0) {
         return null;
       }
       sawImageData = true;
       imageDataLength += length;
-      imageDataRanges.push({ start: dataOffset, end: dataEnd });
+      imageDataRanges.push(dataOffset, dataEnd);
     } else {
       if (sawImageData) {
         endedImageData = true;
@@ -749,8 +764,11 @@ function verifyPng(bytes: Uint8Array): VerifiedRasterImage | null {
         }
         const imageData = new Uint8Array(imageDataLength);
         let imageDataOffset = 0;
-        for (const range of imageDataRanges) {
-          const data = bytes.subarray(range.start, range.end);
+        for (let index = 0; index < imageDataRanges.length; index += 2) {
+          const data = bytes.subarray(
+            imageDataRanges[index] as number,
+            imageDataRanges[index + 1] as number,
+          );
           imageData.set(data, imageDataOffset);
           imageDataOffset += data.length;
         }

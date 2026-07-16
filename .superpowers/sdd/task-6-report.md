@@ -817,3 +817,80 @@ src/modules/settings/provider-test.ts
 tests/unit/provider-test-contract.test.ts
 tests/unit/provider-test.test.ts
 ```
+
+---
+
+## Senior re-review fourth fix cycle — 2026-07-16
+
+### Technically verified root cause and data flow
+
+`verifyPng` bounded the provider image byte size but did not bound the number of synchronous PNG chunk work items. It parsed and CRC-checked every chunk and retained one `{start,end}` object for every `IDAT`. A near-cap payload could therefore contain hundreds of thousands of tiny `IDAT` chunks, causing disproportionate object allocation, GC pressure, and event-loop work in both the producer path and the browser-imported shared contract verifier.
+
+### Exact RED evidence (tests added before production changes)
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts tests/unit/provider-test-contract.test.ts -t "reasonably fragmented|bounded IDAT chunk work budget|malformed over-budget PNG"
+```
+
+Exit 1:
+
+- `tests/unit/provider-test-contract.test.ts`: **1 failed, 35 skipped**.
+- `tests/unit/provider-test.test.ts`: **1 failed, 126 skipped**.
+- Combined selected tests: **2 failed, 3 passed, 161 skipped**.
+- The producer and shared contract both accepted the otherwise-valid PNG containing **4,097 one-byte IDAT chunks** instead of rejecting it. The reasonably fragmented valid PNG and malformed-over-budget no-throw case already passed.
+
+### Minimal implementation
+
+- Added a deterministic conservative PNG budget of **4,096 IDAT chunks** and **4,098 total chunk work items** (IHDR + IDAT budget + IEND).
+- The total work budget is checked before reading or processing each chunk.
+- The IDAT budget rejects the 4,097th IDAT before CRC calculation or range retention.
+- Replaced per-IDAT `{start,end}` objects with compact numeric start/end pairs.
+- Preserved valid fragmentation: a valid PNG split across 64 IDAT chunks remains accepted with byte-derived dimensions in both producer and shared-contract paths.
+
+### Exact GREEN evidence
+
+#### Required regression focus
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts tests/unit/provider-test-contract.test.ts -t "reasonably fragmented|bounded IDAT chunk work budget|malformed over-budget PNG"
+```
+
+Exit 0: **2/2 files passed; 5 passed, 161 skipped**.
+
+#### Complete provider and contract suites
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts tests/unit/provider-test-contract.test.ts
+```
+
+Exit 0: **2/2 files passed; 166/166 tests passed**.
+
+#### Focused four touched/affected suites
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts tests/unit/provider-test-contract.test.ts tests/unit/settings-feedback.test.tsx tests/unit/provider-test-result.test.tsx
+```
+
+Exit 0: **4/4 files passed; 186/186 tests passed**.
+
+### Full verification and audits
+
+- `npm test` — exit 0: **35/35 files, 373/373 tests passed**.
+- `npm run typecheck` — exit 0; `tsc --noEmit` emitted no diagnostics.
+- `npm run lint` — exit 0; ESLint emitted no errors or warnings.
+- `npm run build` — exit 0; optimized production build compiled, TypeScript completed, and **12/12 static pages** generated. The pre-existing nested-worktree multiple-lockfile workspace-root warning remained non-fatal.
+- `git diff --check` — exit 0, no output.
+- Dependency/lockfile diff — empty; no dependency or lockfile changes.
+- Shared browser-path audit — no `Buffer`, `process`, `require`, or `node:` usage in `image-data-verifier.ts` or `provider-test-contract.ts`.
+- Added-line logging/persistence audit — no console/logger, storage, secret-write, persistence, or file-write additions.
+- Failure assertions confirm generic `INVALID_RESPONSE`; serialized results exclude API keys, rejected Base64, and Data URLs.
+
+### Exact changed-file list for this fourth fix cycle
+
+```text
+.superpowers/sdd/progress.md
+.superpowers/sdd/task-6-report.md
+src/modules/settings/image-data-verifier.ts
+tests/unit/provider-test-contract.test.ts
+tests/unit/provider-test.test.ts
+```

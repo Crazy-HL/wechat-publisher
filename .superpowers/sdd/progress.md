@@ -65,3 +65,15 @@ tests/unit/provider-test.test.ts
 - GREEN: encoded-credential focus **4 passed/122 skipped**; producer codec focus **13 passed/113 skipped**; contract codec/budget focus **7 passed/27 skipped**; GIF fragmented/budget focus **6 passed/120 skipped**; combined provider/contract **161/161**; focused provider/contract/UI **181/181**.
 - Full verification: first fresh `npm test` was host-killed with exit 137 before any result; immediate exact rerun passed **35/35 files, 368/368 tests**. Typecheck, warning-free lint, production build (**12/12 static pages**), diff check, dependency/lockfile audit, browser-path Node-API audit, logging/persistence audit, and leak audit all passed. The existing nested-worktree multiple-lockfile build warning remained non-fatal.
 - Changed files: `.superpowers/sdd/progress.md`, `.superpowers/sdd/task-6-report.md`, `src/modules/settings/image-data-verifier.ts`, `src/modules/settings/provider-test.ts`, `tests/unit/provider-test-contract.test.ts`, `tests/unit/provider-test.test.ts`.
+
+---
+
+## Senior re-review fourth fix cycle — 2026-07-16
+
+- Root cause verified: PNG byte-size limits did not bound synchronous chunk count; every tiny IDAT incurred parsing/CRC work and a retained `{start,end}` object in the producer and shared browser-contract verifier.
+- RED: `npx vitest run tests/unit/provider-test.test.ts tests/unit/provider-test-contract.test.ts -t "reasonably fragmented|bounded IDAT chunk work budget|malformed over-budget PNG"` exited 1 with **2 failed, 3 passed, 161 skipped**; producer and contract accepted the valid 4,097-IDAT over-budget fixture.
+- Fix: enforce **4,096 IDAT / 4,098 total PNG chunk work-item** limits before excessive work, reject the 4,097th IDAT before CRC/range retention, and use compact numeric IDAT range pairs instead of per-chunk objects.
+- GREEN regression focus: **5 passed, 161 skipped**. Complete provider/contract: **166/166**. Focused four suites: **186/186**.
+- Full verification: `npm test` **35/35 files, 373/373 tests**; typecheck and warning-free lint passed; production build passed with **12/12 static pages** and only the pre-existing nested-worktree lockfile warning.
+- Audits: diff check clean; dependency/lockfile diff empty; shared browser path contains no Node-only APIs; no added logging/persistence; generic failures exclude API keys, rejected Base64, and Data URLs.
+- Changed files: `.superpowers/sdd/progress.md`, `.superpowers/sdd/task-6-report.md`, `src/modules/settings/image-data-verifier.ts`, `tests/unit/provider-test-contract.test.ts`, `tests/unit/provider-test.test.ts`.
