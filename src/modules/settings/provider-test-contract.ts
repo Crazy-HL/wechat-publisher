@@ -1,4 +1,9 @@
 import { z } from "zod";
+import {
+  decodeCanonicalBase64,
+  verifyRasterImage,
+  type RasterImageMime,
+} from "./image-data-verifier";
 
 export const providerTestKindSchema = z.enum(["text", "image"]);
 export type ProviderTestKind = z.infer<typeof providerTestKindSchema>;
@@ -38,80 +43,28 @@ const safeHttpImageUrlSchema = z.string().min(1).superRefine((value, context) =>
   }
 });
 
-type ImageFormat = "png" | "jpeg" | "webp" | "gif";
-
 const maxImageDataUrlLength = 16 * 1024 * 1024 + 64;
-const imageDataUrlPattern =
-  /^data:image\/(png|jpeg|webp|gif);base64,(.*)$/;
-const strictBase64Pattern =
-  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const supportedImageMimes: readonly RasterImageMime[] = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+];
 
-function decodeStrictBase64(value: string): string | null {
-  if (!value || !strictBase64Pattern.test(value)) {
+function parseImageDataUrl(
+  value: string,
+): { mime: RasterImageMime; base64: string } | null {
+  if (value.length > maxImageDataUrlLength) {
     return null;
   }
-
-  try {
-    const decoded = atob(value);
-    return btoa(decoded) === value ? decoded : null;
-  } catch {
-    return null;
-  }
-}
-
-function hasByteSignature(value: string, signature: readonly number[]): boolean {
-  return (
-    value.length >= signature.length &&
-    signature.every((byte, index) => value.charCodeAt(index) === byte)
-  );
-}
-
-function detectImageFormat(value: string): ImageFormat | null {
-  if (hasByteSignature(value, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) {
-    return "png";
-  }
-  if (hasByteSignature(value, [0xff, 0xd8, 0xff])) {
-    return "jpeg";
-  }
-  if (value.startsWith("GIF87a") || value.startsWith("GIF89a")) {
-    return "gif";
-  }
-  if (value.startsWith("RIFF") && value.slice(8, 12) === "WEBP") {
-    return "webp";
+  for (const mime of supportedImageMimes) {
+    const prefix = `data:${mime};base64,`;
+    if (value.startsWith(prefix)) {
+      return { mime, base64: value.slice(prefix.length) };
+    }
   }
   return null;
 }
-
-const imageDataUrlSchema = z
-  .string()
-  .max(maxImageDataUrlLength)
-  .superRefine((value, context) => {
-    if (value.length > maxImageDataUrlLength) {
-      return;
-    }
-
-    const match = imageDataUrlPattern.exec(value);
-    if (!match) {
-      context.addIssue({ code: "custom", message: "Invalid image data URL" });
-      return;
-    }
-
-    const declaredFormat = match[1] as ImageFormat;
-    const decoded = decodeStrictBase64(match[2] ?? "");
-    if (decoded === null) {
-      context.addIssue({ code: "custom", message: "Invalid image Base64" });
-      return;
-    }
-
-    const detectedFormat = detectImageFormat(decoded);
-    if (detectedFormat === null) {
-      context.addIssue({ code: "custom", message: "Invalid image signature" });
-      return;
-    }
-    if (detectedFormat !== declaredFormat) {
-      context.addIssue({ code: "custom", message: "Image MIME type mismatch" });
-    }
-  });
 
 function hasAtMostCodePoints(value: string, maximum: number): boolean {
   let count = 0;
@@ -145,24 +98,57 @@ const textSuccessSchema = z.object({
   }),
 });
 
+const urlImagePreviewSchema = z
+  .object({
+    source: z.literal("url"),
+    src: safeHttpImageUrlSchema,
+    width: dimensionSchema.optional(),
+    height: dimensionSchema.optional(),
+  })
+  .superRefine((value, context) => {
+    if ((value.width === undefined) !== (value.height === undefined)) {
+      context.addIssue({
+        code: "custom",
+        message: "Image URL dimensions must be supplied together",
+      });
+    }
+  });
+
+const dataUrlImagePreviewSchema = z
+  .object({
+    source: z.literal("data-url"),
+    src: z.string().max(maxImageDataUrlLength),
+    width: dimensionSchema,
+    height: dimensionSchema,
+  })
+  .superRefine((value, context) => {
+    const parsed = parseImageDataUrl(value.src);
+    if (parsed === null) {
+      context.addIssue({ code: "custom", message: "Invalid image data URL" });
+      return;
+    }
+    const bytes = decodeCanonicalBase64(parsed.base64);
+    const verified = bytes === null ? null : verifyRasterImage(bytes);
+    if (verified === null) {
+      context.addIssue({ code: "custom", message: "Invalid raster image data" });
+      return;
+    }
+    if (verified.mime !== parsed.mime) {
+      context.addIssue({ code: "custom", message: "Image MIME type mismatch" });
+    }
+    if (verified.width !== value.width || verified.height !== value.height) {
+      context.addIssue({ code: "custom", message: "Image dimensions mismatch" });
+    }
+  });
+
 const imageSuccessSchema = z.object({
   ok: z.literal(true),
   kind: z.literal("image"),
   model: modelSchema,
   latencyMs: latencySchema,
   preview: z.discriminatedUnion("source", [
-    z.object({
-      source: z.literal("url"),
-      src: safeHttpImageUrlSchema,
-      width: dimensionSchema.optional(),
-      height: dimensionSchema.optional(),
-    }),
-    z.object({
-      source: z.literal("data-url"),
-      src: imageDataUrlSchema,
-      width: dimensionSchema.optional(),
-      height: dimensionSchema.optional(),
-    }),
+    urlImagePreviewSchema,
+    dataUrlImagePreviewSchema,
   ]),
 });
 

@@ -6,3 +6,52 @@ Task 5: complete (commits 7c77f97..d235817, review clean; controller verified on
 Task 6: complete (commits d235817..5947f4b, review clean; full verification warning-free except environmental Next.js worktree-root warning)
 Final review fix pass: complete on 2026-07-16 (credential reflection hardening; structural PNG/JPEG/WebP/GIF validation with actual Base64 dimensions and unknown URL dimensions; contract-safe local fallbacks; result-card assertions; no-referrer thumbnails). RED: provider suite 19 failed/81 passed, bounded-image focus 1 failed/100 skipped, fallback focus 2 failed/13 skipped, result-card suite 1 failed/4 passed. GREEN: touched suites 121/121; full suite 325/325; typecheck/lint/build passed. Changed files: .superpowers/sdd/progress.md, .superpowers/sdd/task-6-report.md, src/app/settings/provider-settings-form.tsx, src/app/settings/provider-test-result.tsx, src/modules/settings/provider-test.ts, tests/unit/provider-test-result.test.tsx, tests/unit/provider-test.test.ts, tests/unit/settings-feedback.test.tsx.
 Independent final verification after handoff (2026-07-16): focused suites 121/121, full suite 325/325, typecheck/lint/build passed; diff check and dependency/logging/persistence audits clean; reports will be force-added because `.superpowers/` is intentionally ignored.
+
+---
+
+## Senior re-review second fix cycle — 2026-07-16
+
+### Root causes
+
+- Decoded image-byte reflection scanning covered only literal API-key/Bearer bytes, not canonical Base64 or percent-encoded/mixed percent-encoded credential metadata.
+- Producer and client contract used different weak image checks; the contract accepted header-only/truncated containers and untruthful/missing/unpaired dimensions.
+- Producer format parsers did not validate PNG critical CRC/zlib structure, JPEG SOF/SOS/entropy, WebP payload beyond headers, or meaningful GIF LZW codes.
+
+### Exact RED
+
+- `npx vitest run tests/unit/provider-test.test.ts -t "embedded in decoded image metadata"` — exit 1; **5 failed, 1 passed, 107 skipped (113 total)**.
+- `npx vitest run tests/unit/provider-test-contract.test.ts` — exit 1; **10 failed, 17 passed (27 total)**.
+- `npx vitest run tests/unit/provider-test.test.ts -t "minimally wrapped non-decodable"` — exit 1; **7 failed, 106 skipped (113 total)**.
+
+### Exact GREEN
+
+- Encoded metadata focus — exit 0; **6 passed, 107 skipped (113 total)**.
+- Minimally wrapped container focus — exit 0; **7 passed, 106 skipped (113 total)**.
+- Contract suite — exit 0; **27/27 passed**.
+- Provider suite — exit 0; **113/113 passed**.
+- Combined touched suites — exit 0; **2/2 files, 140/140 tests passed**.
+
+The first GREEN attempt exposed an invalid retained 1x1 PNG fixture: stored critical IDAT CRC `69769cad`, computed `16151476`. The fixture CRC was corrected; strict production CRC validation remained intact.
+
+### Full verification
+
+- `npm test` — exit 0; **35/35 files, 347/347 tests passed**.
+- `npm run typecheck` — exit 0, no diagnostics.
+- `npm run lint` — exit 0, warning-free.
+- `npm run build` — exit 0; compile/typecheck/page generation/finalization passed, **12/12 static pages** generated; only the pre-existing non-fatal nested-worktree multiple-lockfile warning appeared.
+- `git diff --check` — exit 0, no output.
+- Dependency/lockfile diff — empty.
+- Browser shared-path audit — no Node-only APIs.
+- Logging/persistence audit — no logging or persistence additions and no rejected secret/Base64/Data-URL exposure.
+
+### Exact changed files
+
+```text
+.superpowers/sdd/progress.md
+.superpowers/sdd/task-6-report.md
+src/modules/settings/image-data-verifier.ts
+src/modules/settings/provider-test-contract.ts
+src/modules/settings/provider-test.ts
+tests/unit/provider-test-contract.test.ts
+tests/unit/provider-test.test.ts
+```

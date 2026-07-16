@@ -1,14 +1,56 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   parseProviderTestResult,
   providerTestResultSchema,
 } from "@/modules/settings/provider-test-contract";
 
-const pngDataUrl =
-  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nK0AAAAASUVORK5CYII=";
-const jpegDataUrl = "data:image/jpeg;base64,/9j/2Q==";
-const webpDataUrl = "data:image/webp;base64,UklGRgAAAABXRUJQ";
-const gifDataUrl = "data:image/gif;base64,R0lGODlh";
+const validImageFixtures = [
+  {
+    mime: "image/png",
+    base64:
+      "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEUlEQVR4nGP438DwH4YZkDkAw/4O9VRM124AAAAASUVORK5CYII=",
+    width: 3,
+    height: 2,
+  },
+  {
+    mime: "image/jpeg",
+    base64:
+      "/9j/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAACAAMDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAAB//EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AL4AeKr/2Q==",
+    width: 3,
+    height: 2,
+  },
+  {
+    mime: "image/webp",
+    base64:
+      "UklGRjwAAABXRUJQVlA4IDAAAAAQAgCdASoDAAIAAUAmJaACdLoB+AH4AAPIAP7qKv/98CWlQN/yBf/bQzqhL/fMAAA=",
+    width: 3,
+    height: 2,
+  },
+  {
+    mime: "image/gif",
+    base64: "R0lGODlhAwACAIAAAExpcf+AACH5BAUAAAAALAAAAAADAAIAAAICjF8AOw==",
+    width: 3,
+    height: 2,
+  },
+] as const;
+
+const pngDataUrl = `data:image/png;base64,${validImageFixtures[0].base64}`;
+
+function imageResult(
+  preview: Record<string, unknown>,
+): Record<string, unknown> {
+  return {
+    ok: true,
+    kind: "image",
+    model: "model",
+    latencyMs: 1,
+    preview,
+  };
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 describe("provider test result contract", () => {
   it("accepts text, image, and failure results", () => {
@@ -31,8 +73,8 @@ describe("provider test result contract", () => {
         preview: {
           source: "data-url",
           src: pngDataUrl,
-          width: 256,
-          height: 256,
+          width: 3,
+          height: 2,
         },
       }),
     ).toMatchObject({ ok: true, kind: "image" });
@@ -53,36 +95,101 @@ describe("provider test result contract", () => {
   it.each([
     "http://example.test/image.png",
     "https://example.test/image.png",
-  ])("accepts an HTTP(S) image URL: %s", (src) => {
+  ])("accepts an HTTP(S) image URL without dimensions or fetching: %s", (src) => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+
     expect(
-      parseProviderTestResult({
-        ok: true,
-        kind: "image",
-        model: "model",
-        latencyMs: 1,
-        preview: { source: "url", src },
-      }),
+      parseProviderTestResult(imageResult({ source: "url", src })),
     ).toMatchObject({
       ok: true,
       kind: "image",
       preview: { source: "url", src },
     });
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it.each([pngDataUrl, jpegDataUrl, webpDataUrl, gifDataUrl])(
-    "accepts an image data URL with a matching signature",
-    (src) => {
-      expect(
-        parseProviderTestResult({
-          ok: true,
-          kind: "image",
-          model: "model",
-          latencyMs: 1,
-          preview: { source: "data-url", src },
+  it.each([
+    { label: "width only", dimensions: { width: 3 } },
+    { label: "height only", dimensions: { height: 2 } },
+  ])("rejects an image URL with $label", ({ dimensions }) => {
+    expect(
+      parseProviderTestResult(
+        imageResult({
+          source: "url",
+          src: "https://example.test/image.png",
+          ...dimensions,
         }),
-      ).toMatchObject({ ok: true, kind: "image" });
+      ),
+    ).toBeNull();
+  });
+
+  it.each(validImageFixtures)(
+    "accepts a structurally valid $mime data URL when dimensions match",
+    ({ mime, base64, width, height }) => {
+      const value = imageResult({
+        source: "data-url",
+        src: `data:${mime};base64,${base64}`,
+        width,
+        height,
+      });
+      expect(parseProviderTestResult(value)).toEqual(value);
     },
   );
+
+  it.each([
+    { label: "width only", dimensions: { width: 3 } },
+    { label: "height only", dimensions: { height: 2 } },
+    { label: "neither dimension", dimensions: {} },
+  ])("rejects valid image data with $label", ({ dimensions }) => {
+    expect(
+      parseProviderTestResult(
+        imageResult({
+          source: "data-url",
+          src: pngDataUrl,
+          ...dimensions,
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it("rejects valid image data when supplied dimensions do not match bytes", () => {
+    expect(
+      parseProviderTestResult(
+        imageResult({
+          source: "data-url",
+          src: pngDataUrl,
+          width: 256,
+          height: 256,
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it.each([
+    {
+      label: "header-only JPEG",
+      src: "data:image/jpeg;base64,/9j/2Q==",
+    },
+    {
+      label: "header-only WebP",
+      src: "data:image/webp;base64,UklGRgAAAABXRUJQ",
+    },
+    {
+      label: "header-only GIF",
+      src: "data:image/gif;base64,R0lGODlh",
+    },
+    {
+      label: "signature/chunk-truncated PNG",
+      src: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAE=",
+    },
+  ])("rejects $label", ({ src }) => {
+    expect(
+      parseProviderTestResult(
+        imageResult({ source: "data-url", src, width: 1, height: 1 }),
+      ),
+    ).toBeNull();
+  });
 
   it("counts the text preview limit by Unicode code point", () => {
     const boundaryText = `${"😀".repeat(199)}…`;
@@ -116,82 +223,57 @@ describe("provider test result contract", () => {
     },
     {
       label: "javascript image URL",
-      value: {
-        ok: true,
-        kind: "image",
-        model: "model",
-        latencyMs: 1,
-        preview: { source: "url", src: "javascript:alert(1)" },
-      },
+      value: imageResult({ source: "url", src: "javascript:alert(1)" }),
     },
     {
       label: "credentialed image URL",
-      value: {
-        ok: true,
-        kind: "image",
-        model: "model",
-        latencyMs: 1,
-        preview: {
-          source: "url",
-          src: "https://user:password@example.test/image.png",
-        },
-      },
+      value: imageResult({
+        source: "url",
+        src: "https://user:password@example.test/image.png",
+      }),
     },
     {
       label: "unsupported data URL",
-      value: {
-        ok: true,
-        kind: "image",
-        model: "model",
-        latencyMs: 1,
-        preview: { source: "data-url", src: "data:text/html;base64,PGgxPng8L2gxPg==" },
-      },
+      value: imageResult({
+        source: "data-url",
+        src: "data:text/html;base64,PGgxPng8L2gxPg==",
+        width: 1,
+        height: 1,
+      }),
     },
     {
       label: "image URL fragment",
-      value: {
-        ok: true,
-        kind: "image",
-        model: "model",
-        latencyMs: 1,
-        preview: {
-          source: "url",
-          src: "https://example.test/image.png#fragment",
-        },
-      },
+      value: imageResult({
+        source: "url",
+        src: "https://example.test/image.png#fragment",
+      }),
     },
     {
       label: "malformed Base64 image data",
-      value: {
-        ok: true,
-        kind: "image",
-        model: "model",
-        latencyMs: 1,
-        preview: {
-          source: "data-url",
-          src: "data:image/png;base64,iVBORw0KGgoAA",
-        },
-      },
+      value: imageResult({
+        source: "data-url",
+        src: "data:image/png;base64,iVBORw0KGgoAA",
+        width: 1,
+        height: 1,
+      }),
     },
     {
       label: "MIME-spoofed image data",
-      value: {
-        ok: true,
-        kind: "image",
-        model: "model",
-        latencyMs: 1,
-        preview: { source: "data-url", src: "data:image/png;base64,/9j/2Q==" },
-      },
+      value: imageResult({
+        source: "data-url",
+        src: "data:image/png;base64,/9j/2Q==",
+        width: 1,
+        height: 1,
+      }),
     },
     {
       label: "image data without a valid signature",
-      value: {
-        ok: true,
-        kind: "image",
-        model: "model",
-        latencyMs: 1,
-        preview: { source: "data-url", src: "data:image/png;base64,SGVsbG8=" },
-      },
+      value: imageResult({
+        source: "data-url",
+        src: "data:image/png;base64,SGVsbG8=",
+        width: 1,
+        height: 1,
+      }),
     },
     {
       label: "unknown error code",

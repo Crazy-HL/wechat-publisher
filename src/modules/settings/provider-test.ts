@@ -1,5 +1,10 @@
 import { z } from "zod";
 import {
+  decodeCanonicalBase64,
+  verifyRasterImage,
+  type VerifiedRasterImage,
+} from "./image-data-verifier";
+import {
   imageProviderSettingsSchema,
   textProviderSettingsSchema,
   type ImageProviderSettingsInput,
@@ -184,13 +189,66 @@ function reflectsCredential(
   return candidates.some((candidate) => decoded.includes(candidate));
 }
 
+function hexByteValue(code: number): number {
+  if (code >= 48 && code <= 57) {
+    return code - 48;
+  }
+  if (code >= 65 && code <= 70) {
+    return code - 55;
+  }
+  if (code >= 97 && code <= 102) {
+    return code - 87;
+  }
+  return -1;
+}
+
+function percentDecodeBytes(bytes: Uint8Array): Uint8Array | null {
+  const firstPercent = bytes.indexOf(0x25);
+  if (firstPercent < 0) {
+    return null;
+  }
+
+  const decoded = new Uint8Array(bytes.length);
+  decoded.set(bytes.subarray(0, firstPercent));
+  let inputOffset = firstPercent;
+  let outputOffset = firstPercent;
+  while (inputOffset < bytes.length) {
+    if (bytes[inputOffset] === 0x25 && inputOffset + 2 < bytes.length) {
+      const high = hexByteValue(bytes[inputOffset + 1] as number);
+      const low = hexByteValue(bytes[inputOffset + 2] as number);
+      if (high >= 0 && low >= 0) {
+        decoded[outputOffset] = (high << 4) | low;
+        outputOffset += 1;
+        inputOffset += 3;
+        continue;
+      }
+    }
+    decoded[outputOffset] = bytes[inputOffset] as number;
+    outputOffset += 1;
+    inputOffset += 1;
+  }
+  return decoded.subarray(0, outputOffset);
+}
+
+function bytesIncludeAny(bytes: Uint8Array, candidates: string[]): boolean {
+  const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return candidates.some((candidate) =>
+    buffer.includes(Buffer.from(candidate, "utf8")),
+  );
+}
+
 function bytesReflectCredential(bytes: Uint8Array, apiKey: string): boolean {
   if (!apiKey) {
     return false;
   }
-  const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  return [apiKey, `Bearer ${apiKey}`].some((candidate) =>
-    buffer.includes(Buffer.from(candidate, "utf8")),
+  if (bytesIncludeAny(bytes, credentialCandidates(apiKey))) {
+    return true;
+  }
+
+  const percentDecoded = percentDecodeBytes(bytes);
+  return (
+    percentDecoded !== null &&
+    bytesIncludeAny(percentDecoded, [apiKey, `Bearer ${apiKey}`])
   );
 }
 
@@ -609,363 +667,18 @@ export async function testTextProvider(
   };
 }
 
-type SupportedImageMime =
-  | "image/png"
-  | "image/jpeg"
-  | "image/webp"
-  | "image/gif";
-
-type VerifiedImage = {
-  mime: SupportedImageMime;
-  width: number;
-  height: number;
-};
-
-type ImageDimensions = Pick<VerifiedImage, "width" | "height">;
-
-const maxImageDimension = 100_000;
-
-function startsWithBytes(bytes: Uint8Array, signature: readonly number[]): boolean {
-  return signature.every((byte, index) => bytes[index] === byte);
-}
-
-function validDimensions(width: number, height: number): boolean {
-  return (
-    Number.isInteger(width) &&
-    Number.isInteger(height) &&
-    width > 0 &&
-    height > 0 &&
-    width <= maxImageDimension &&
-    height <= maxImageDimension
-  );
-}
-
-function pngDimensions(bytes: Uint8Array): ImageDimensions | null {
-  const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-  if (!startsWithBytes(bytes, signature)) {
+function verifyImage(
+  base64: string,
+  apiKey: string,
+): VerifiedRasterImage | null {
+  if (reflectsCredential(base64, apiKey, { decodePercent: false })) {
     return null;
   }
-
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let offset = signature.length;
-  let dimensions: ImageDimensions | null = null;
-  let sawImageData = false;
-  while (offset + 12 <= bytes.length) {
-    const length = view.getUint32(offset);
-    const chunkEnd = offset + 12 + length;
-    if (chunkEnd > bytes.length) {
-      return null;
-    }
-    const type = Buffer.from(
-      bytes.buffer,
-      bytes.byteOffset + offset + 4,
-      4,
-    ).toString("ascii");
-    if (dimensions === null) {
-      if (type !== "IHDR" || length !== 13) {
-        return null;
-      }
-      const width = view.getUint32(offset + 8);
-      const height = view.getUint32(offset + 12);
-      if (!validDimensions(width, height)) {
-        return null;
-      }
-      dimensions = { width, height };
-    } else if (type === "IHDR") {
-      return null;
-    }
-    if (type === "IDAT" && length > 0) {
-      sawImageData = true;
-    }
-    if (type === "IEND") {
-      return length === 0 && sawImageData && chunkEnd === bytes.length
-        ? dimensions
-        : null;
-    }
-    offset = chunkEnd;
-  }
-  return null;
-}
-
-function isJpegStartOfFrame(marker: number): boolean {
-  return (
-    (marker >= 0xc0 && marker <= 0xc3) ||
-    (marker >= 0xc5 && marker <= 0xc7) ||
-    (marker >= 0xc9 && marker <= 0xcb) ||
-    (marker >= 0xcd && marker <= 0xcf)
-  );
-}
-
-function jpegDimensions(bytes: Uint8Array): ImageDimensions | null {
-  if (!startsWithBytes(bytes, [0xff, 0xd8])) {
+  const bytes = decodeCanonicalBase64(base64);
+  if (bytes === null || bytesReflectCredential(bytes, apiKey)) {
     return null;
   }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let offset = 2;
-  let dimensions: ImageDimensions | null = null;
-  let sawScan = false;
-  let pendingMarker: number | null = null;
-
-  while (offset < bytes.length) {
-    let marker: number;
-    if (pendingMarker !== null) {
-      marker = pendingMarker;
-      pendingMarker = null;
-    } else {
-      if (bytes[offset] !== 0xff) {
-        return null;
-      }
-      while (bytes[offset] === 0xff) {
-        offset += 1;
-      }
-      if (offset >= bytes.length) {
-        return null;
-      }
-      marker = bytes[offset] as number;
-      offset += 1;
-    }
-
-    if (marker === 0xd9) {
-      return dimensions && sawScan && offset === bytes.length ? dimensions : null;
-    }
-    if (
-      marker === 0xd8 ||
-      marker === 0x01 ||
-      (marker >= 0xd0 && marker <= 0xd7)
-    ) {
-      continue;
-    }
-    if (marker === 0x00 || offset + 2 > bytes.length) {
-      return null;
-    }
-
-    const segmentLength = view.getUint16(offset);
-    if (segmentLength < 2 || offset + segmentLength > bytes.length) {
-      return null;
-    }
-    if (isJpegStartOfFrame(marker)) {
-      if (segmentLength < 8) {
-        return null;
-      }
-      const height = view.getUint16(offset + 3);
-      const width = view.getUint16(offset + 5);
-      if (!validDimensions(width, height)) {
-        return null;
-      }
-      dimensions = { width, height };
-    }
-
-    offset += segmentLength;
-    if (marker !== 0xda) {
-      continue;
-    }
-    sawScan = true;
-    while (offset < bytes.length) {
-      if (bytes[offset] !== 0xff) {
-        offset += 1;
-        continue;
-      }
-      while (bytes[offset] === 0xff) {
-        offset += 1;
-      }
-      if (offset >= bytes.length) {
-        return null;
-      }
-      const scanMarker = bytes[offset] as number;
-      offset += 1;
-      if (scanMarker === 0x00 || (scanMarker >= 0xd0 && scanMarker <= 0xd7)) {
-        continue;
-      }
-      if (scanMarker === 0xd9) {
-        return dimensions && offset === bytes.length ? dimensions : null;
-      }
-      pendingMarker = scanMarker;
-      break;
-    }
-  }
-  return null;
-}
-
-function webpLossyDimensions(bytes: Uint8Array): ImageDimensions | null {
-  if (
-    bytes.length < 10 ||
-    (bytes[0] as number) & 1 ||
-    !startsWithBytes(bytes.subarray(3), [0x9d, 0x01, 0x2a])
-  ) {
-    return null;
-  }
-  const width = ((bytes[7] as number) << 8 | (bytes[6] as number)) & 0x3fff;
-  const height = ((bytes[9] as number) << 8 | (bytes[8] as number)) & 0x3fff;
-  return validDimensions(width, height) ? { width, height } : null;
-}
-
-function webpLosslessDimensions(bytes: Uint8Array): ImageDimensions | null {
-  if (bytes.length < 5 || bytes[0] !== 0x2f) {
-    return null;
-  }
-  const width = 1 + (bytes[1] as number) + (((bytes[2] as number) & 0x3f) << 8);
-  const height =
-    1 +
-    (((bytes[2] as number) & 0xc0) >> 6) +
-    ((bytes[3] as number) << 2) +
-    (((bytes[4] as number) & 0x0f) << 10);
-  return validDimensions(width, height) ? { width, height } : null;
-}
-
-function webpDimensions(bytes: Uint8Array): ImageDimensions | null {
-  if (
-    bytes.length < 20 ||
-    Buffer.from(bytes.subarray(0, 4)).toString("ascii") !== "RIFF" ||
-    Buffer.from(bytes.subarray(8, 12)).toString("ascii") !== "WEBP"
-  ) {
-    return null;
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (view.getUint32(4, true) + 8 !== bytes.length) {
-    return null;
-  }
-
-  let offset = 12;
-  let dimensions: ImageDimensions | null = null;
-  let sawImageChunk = false;
-  while (offset + 8 <= bytes.length) {
-    const type = Buffer.from(bytes.subarray(offset, offset + 4)).toString("ascii");
-    const length = view.getUint32(offset + 4, true);
-    const dataStart = offset + 8;
-    const dataEnd = dataStart + length;
-    const chunkEnd = dataEnd + (length % 2);
-    if (chunkEnd > bytes.length) {
-      return null;
-    }
-    const chunk = bytes.subarray(dataStart, dataEnd);
-    if (type === "VP8 ") {
-      dimensions = webpLossyDimensions(chunk);
-      sawImageChunk = dimensions !== null;
-    } else if (type === "VP8L") {
-      dimensions = webpLosslessDimensions(chunk);
-      sawImageChunk = dimensions !== null;
-    }
-    if ((type === "VP8 " || type === "VP8L") && dimensions === null) {
-      return null;
-    }
-    offset = chunkEnd;
-  }
-  return offset === bytes.length && sawImageChunk ? dimensions : null;
-}
-
-function skipGifSubBlocks(bytes: Uint8Array, start: number): number | null {
-  let offset = start;
-  while (offset < bytes.length) {
-    const length = bytes[offset] as number;
-    offset += 1;
-    if (length === 0) {
-      return offset;
-    }
-    if (offset + length > bytes.length) {
-      return null;
-    }
-    offset += length;
-  }
-  return null;
-}
-
-function gifDimensions(bytes: Uint8Array): ImageDimensions | null {
-  if (bytes.length < 13) {
-    return null;
-  }
-  const header = Buffer.from(bytes.subarray(0, 6)).toString("ascii");
-  if (header !== "GIF87a" && header !== "GIF89a") {
-    return null;
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const width = view.getUint16(6, true);
-  const height = view.getUint16(8, true);
-  if (!validDimensions(width, height)) {
-    return null;
-  }
-
-  let offset = 13;
-  const packed = bytes[10] as number;
-  if (packed & 0x80) {
-    offset += 3 * 2 ** ((packed & 0x07) + 1);
-  }
-  if (offset > bytes.length) {
-    return null;
-  }
-
-  let sawImage = false;
-  while (offset < bytes.length) {
-    const blockType = bytes[offset] as number;
-    offset += 1;
-    if (blockType === 0x3b) {
-      return sawImage && offset === bytes.length ? { width, height } : null;
-    }
-    if (blockType === 0x21) {
-      if (offset >= bytes.length) {
-        return null;
-      }
-      offset += 1;
-      const next = skipGifSubBlocks(bytes, offset);
-      if (next === null) {
-        return null;
-      }
-      offset = next;
-      continue;
-    }
-    if (blockType !== 0x2c || offset + 9 > bytes.length) {
-      return null;
-    }
-    const imagePacked = bytes[offset + 8] as number;
-    offset += 9;
-    if (imagePacked & 0x80) {
-      offset += 3 * 2 ** ((imagePacked & 0x07) + 1);
-    }
-    if (offset >= bytes.length) {
-      return null;
-    }
-    const minimumCodeSize = bytes[offset] as number;
-    offset += 1;
-    if (minimumCodeSize < 2 || minimumCodeSize > 8) {
-      return null;
-    }
-    const next = skipGifSubBlocks(bytes, offset);
-    if (next === null || next === offset + 1) {
-      return null;
-    }
-    offset = next;
-    sawImage = true;
-  }
-  return null;
-}
-
-function verifyImage(base64: string, apiKey: string): VerifiedImage | null {
-  if (
-    !isStandardBase64Metadata(base64) ||
-    reflectsCredential(base64, apiKey, { decodePercent: false })
-  ) {
-    return null;
-  }
-  const bytes = Buffer.from(base64, "base64");
-  if (bytes.toString("base64") !== base64 || bytesReflectCredential(bytes, apiKey)) {
-    return null;
-  }
-
-  const formats: Array<{
-    mime: SupportedImageMime;
-    dimensions: (value: Uint8Array) => ImageDimensions | null;
-  }> = [
-    { mime: "image/png", dimensions: pngDimensions },
-    { mime: "image/jpeg", dimensions: jpegDimensions },
-    { mime: "image/webp", dimensions: webpDimensions },
-    { mime: "image/gif", dimensions: gifDimensions },
-  ];
-  for (const format of formats) {
-    const dimensions = format.dimensions(bytes);
-    if (dimensions) {
-      return { mime: format.mime, ...dimensions };
-    }
-  }
-  return null;
+  return verifyRasterImage(bytes);
 }
 
 export async function testImageProvider(

@@ -584,3 +584,117 @@ After receiving the implementation handoff, the final-review implementer indepen
 - Added-line logging/persistence scan — no console/logger/persistence additions; the provider-test route still only reads a stored secret with `service.getSecret` and adds no settings write path.
 
 The RED evidence and changed-file list recorded in the preceding final-review section remain exact and unchanged.
+
+---
+
+# Senior re-review second fix cycle — 2026-07-16
+
+## Re-verified root causes and data flow
+
+1. `testImageProvider` decoded `b64_json`, but `bytesReflectCredential` searched decoded bytes only for literal UTF-8 API-key and `Bearer <key>` bytes. Canonical Base64 representations and percent-encoded/mixed percent-encoded representations embedded in decoded PNG metadata therefore reached the browser in a Data URL.
+2. The producer and shared runtime contract had separate image checks. The producer used loose per-format dimension parsers, while `provider-test-contract.ts` only canonical-decoded Base64 and checked magic signatures. This let the client contract accept truncated/header-only images, omitted or false Data-URL dimensions, MIME/byte disagreement, and unpaired URL dimensions.
+3. The producer parsers accepted minimally wrapped containers without validating critical internal structure: PNG critical CRC/IHDR/zlib invariants, JPEG SOF/SOS component structure and scan entropy, WebP image payload beyond frame headers, and meaningful GIF LZW codes.
+
+## Exact RED evidence (tests added before production changes)
+
+### Encoded credentials in decoded image metadata
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts -t "embedded in decoded image metadata"
+```
+
+Exit 1: **1 file failed; 5 failed, 1 passed, 107 skipped (113 total)**. All five new canonical-Base64/fully-percent-encoded/mixed-percent-encoded credential cases returned `ok: true` instead of generic image `INVALID_RESPONSE`.
+
+### Shared runtime image contract
+
+```bash
+npx vitest run tests/unit/provider-test-contract.test.ts
+```
+
+Exit 1: **1 file failed; 10 failed, 17 passed (27 total)**. The contract accepted URL width-only/height-only results, Data URLs with width-only/height-only/no dimensions, mismatched byte dimensions, header-only JPEG/WebP/GIF, and a signature/chunk-truncated PNG.
+
+### Minimally wrapped non-decodable producer payloads
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts -t "minimally wrapped non-decodable"
+```
+
+Exit 1: **1 file failed; 7 failed, 106 skipped (113 total)**. Every adversarial PNG/JPEG/WebP/GIF container returned `ok: true` instead of generic image `INVALID_RESPONSE`.
+
+## Implementation and boundedness
+
+- Added `src/modules/settings/image-data-verifier.ts`, a browser-compatible shared verifier with no `Buffer`, Node builtin, recursive decoding, or URL fetch.
+- Added a canonical standard-Base64 decoder capped at the existing **16 MiB encoded field limit**, decoding directly to a bounded `Uint8Array` with canonical padding-bit checks.
+- Shared structural verification now extracts byte-derived MIME/dimensions and validates:
+  - PNG signature, IHDR fields, critical chunk ordering/CRCs, contiguous nonempty IDAT, and conservative zlib/deflate header structure;
+  - JPEG SOF/SOS lengths and component relationships plus nonempty entropy before terminal EOI;
+  - exact WebP RIFF/chunk sizing, VP8/VP8L invariants, and payload beyond the 10-byte/5-byte headers;
+  - GIF descriptors/subblocks and a bounded LZW code walk requiring clear, data, dictionary progression, and end codes.
+- Producer credential scanning remains server-only. It scans decoded bytes for literal API key/Bearer and canonical Base64 key/Bearer bytes, then performs one bounded same-or-smaller percent-decoding pass and scans for literal API key/Bearer. It does not route image bytes through the 256 KiB text guard and does not recursively decode arbitrary Base64 substrings.
+- Data-URL contract results now require both dimensions, verified MIME equality, and exact byte-derived dimensions. URL results permit no dimensions or a complete width/height pair and never fetch the URL.
+- During the first GREEN attempt, the retained 1x1 PNG fixture was correctly rejected because its critical IDAT CRC was invalid (`69769cad`; computed `16151476`). The test fixture was corrected to the same PNG bytes with the valid CRC; production CRC validation was not weakened.
+
+## Exact GREEN evidence
+
+### Encoded metadata focus
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts -t "embedded in decoded image metadata"
+```
+
+Exit 0: **1 file passed; 6 passed, 107 skipped (113 total)**.
+
+### Minimally wrapped container focus
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts -t "minimally wrapped non-decodable"
+```
+
+Exit 0: **1 file passed; 7 passed, 106 skipped (113 total)**.
+
+### Shared contract suite
+
+```bash
+npx vitest run tests/unit/provider-test-contract.test.ts
+```
+
+Exit 0: **1 file passed; 27/27 tests passed**.
+
+### Complete provider suite
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts
+```
+
+Exit 0: **1 file passed; 113/113 tests passed**.
+
+### Combined touched suites
+
+```bash
+npx vitest run tests/unit/provider-test.test.ts tests/unit/provider-test-contract.test.ts
+```
+
+Exit 0: **2 files passed; 140/140 tests passed**.
+
+## Full verification and audits
+
+- `npm test` — exit 0: **35/35 files, 347/347 tests passed**.
+- `npm run typecheck` — exit 0; `tsc --noEmit` emitted no diagnostics.
+- `npm run lint` — exit 0; ESLint emitted no errors or warnings.
+- `npm run build` — exit 0; optimized production build compiled, TypeScript completed, and **12/12 static pages** generated. The pre-existing nested-worktree multiple-lockfile workspace-root warning remained non-fatal.
+- `git diff --check` — exit 0, no output.
+- Dependency/lockfile diff — empty; no dependency or lockfile changes.
+- Shared browser-path audit — no `Buffer`, `require`, `process`, or `node:` usage in `image-data-verifier.ts` or `provider-test-contract.ts`.
+- Added-line logging/persistence audit — no console/logger or settings-write/persistence additions; rejected secrets, encoded credentials, upstream Base64, and Data URLs are asserted absent from structured failures.
+
+## Exact changed-file list for this second fix cycle
+
+```text
+.superpowers/sdd/progress.md
+.superpowers/sdd/task-6-report.md
+src/modules/settings/image-data-verifier.ts
+src/modules/settings/provider-test-contract.ts
+src/modules/settings/provider-test.ts
+tests/unit/provider-test-contract.test.ts
+tests/unit/provider-test.test.ts
+```
