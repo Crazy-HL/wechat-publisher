@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createTestDatabase } from "../helpers/database";
 import { createWorkflowRepository } from "@/modules/workflows/repository";
+import { createWorkflowService } from "@/modules/workflows/service";
 import { defaultWorkflowSteps } from "@/modules/workflows/schema";
 
 describe("workflow repository", () => {
@@ -249,4 +250,135 @@ describe("workflow repository", () => {
     }
   });
 
+});
+
+
+describe("workflow service", () => {
+  it("creates templates with default steps and parsed defaults", async () => {
+    const { database, cleanup } = createTestDatabase();
+    try {
+      const service = createWorkflowService(database);
+      const template = await service.createTemplate({ name: "日更流程" });
+
+      expect(template.description).toBe("");
+      expect(template.status).toBe("active");
+      expect(template.automationMode).toBe("manual");
+      expect(template.publishMethod).toBe("api");
+      expect(template.defaultTheme).toBe("default");
+      expect(template.defaultColor).toBe("#ee7246");
+      expect(template.steps.map((step) => step.key)).toEqual([
+        "topic",
+        "writing",
+        "image",
+        "review",
+        "publish",
+      ]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("creates a draft run from a template step snapshot", async () => {
+    const { database, cleanup } = createTestDatabase();
+    try {
+      const service = createWorkflowService(database);
+      const template = await service.createTemplate({ name: "深度长文" });
+      await service.updateTemplate(template.id, { name: "深度长文 v2" });
+
+      const run = await service.createRun({
+        templateId: template.id,
+        title: "自动化发布系统设计",
+        topic: "从人工看板开始演进",
+        columnName: "产品架构",
+      });
+
+      expect(run.status).toBe("draft");
+      expect(run.currentStepKey).toBe("topic");
+      expect(run.templateName).toBe("深度长文 v2");
+      expect(run.steps).toHaveLength(5);
+      expect(run.steps.every((step) => step.status === "pending")).toBe(true);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("starts and completes steps through review and publish states", async () => {
+    const { database, cleanup } = createTestDatabase();
+    try {
+      const service = createWorkflowService(database);
+      const template = await service.createTemplate({ name: "发布流程" });
+      let run = await service.createRun({
+        templateId: template.id,
+        title: "公众号自动化",
+      });
+
+      run = await service.transitionRun(run.id, { action: "start" });
+      expect(run.status).toBe("running");
+      expect(run.steps[0]!.status).toBe("running");
+
+      run = await service.transitionRun(run.id, { action: "complete_current_step" });
+      expect(run.status).toBe("running");
+      expect(run.currentStepKey).toBe("writing");
+
+      run = await service.transitionRun(run.id, { action: "complete_current_step" });
+      expect(run.currentStepKey).toBe("image");
+
+      run = await service.transitionRun(run.id, { action: "complete_current_step" });
+      expect(run.status).toBe("reviewing");
+      expect(run.currentStepKey).toBe("review");
+
+      run = await service.transitionRun(run.id, { action: "complete_current_step" });
+      expect(run.status).toBe("ready_to_publish");
+      expect(run.currentStepKey).toBe("publish");
+
+      run = await service.transitionRun(run.id, { action: "complete_current_step" });
+      expect(run.status).toBe("published");
+      expect(run.steps.every((step) => step.status === "completed")).toBe(true);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("blocks and resumes the current step", async () => {
+    const { database, cleanup } = createTestDatabase();
+    try {
+      const service = createWorkflowService(database);
+      const template = await service.createTemplate({ name: "阻塞测试" });
+      let run = await service.createRun({ templateId: template.id, title: "卡住的文章" });
+
+      run = await service.transitionRun(run.id, { action: "start" });
+      run = await service.transitionRun(run.id, { action: "block", notes: "缺少采访素材" });
+      expect(run.status).toBe("blocked");
+      expect(run.steps[0]!.status).toBe("blocked");
+      expect(run.steps[0]!.notes).toBe("缺少采访素材");
+
+      run = await service.transitionRun(run.id, { action: "resume" });
+      expect(run.status).toBe("running");
+      expect(run.steps[0]!.status).toBe("running");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("rejects terminal runs and impossible transitions", async () => {
+    const { database, cleanup } = createTestDatabase();
+    try {
+      const service = createWorkflowService(database);
+      const template = await service.createTemplate({ name: "非法状态测试" });
+      let run = await service.createRun({ templateId: template.id, title: "终态文章" });
+
+      await expect(
+        service.transitionRun(run.id, { action: "complete_current_step" }),
+      ).rejects.toThrow("Current step is not running");
+
+      run = await service.transitionRun(run.id, { action: "cancel" });
+      expect(run.status).toBe("cancelled");
+
+      await expect(
+        service.transitionRun(run.id, { action: "start" }),
+      ).rejects.toThrow("Workflow run is terminal");
+    } finally {
+      cleanup();
+    }
+  });
 });
