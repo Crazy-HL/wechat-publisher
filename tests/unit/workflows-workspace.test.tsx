@@ -179,7 +179,7 @@ describe("WorkflowsWorkspace", () => {
     );
   });
 
-  it("transitions a run through the API and replaces it with the returned run", async () => {
+  it("transitions a draft run with start and replaces it with the returned run", async () => {
     const draftRun = run({
       status: "draft",
       currentStepKey: "topic",
@@ -208,5 +208,96 @@ describe("WorkflowsWorkspace", () => {
         body: JSON.stringify({ action: "start", notes: "" }),
       }),
     );
+  });
+
+  it.each([
+    ["完成当前步骤", "complete_current_step"],
+    ["标记阻塞", "block"],
+    ["取消", "cancel"],
+  ] as const)("calls the transition API for %s", async (buttonLabel, action) => {
+    const nextRun = run({
+      status:
+        action === "block"
+          ? "blocked"
+          : action === "cancel"
+            ? "cancelled"
+            : "reviewing",
+      currentStepKey: action === "complete_current_step" ? "review" : "writing",
+      steps: run({ currentStepKey: "writing" }).steps.map((step) => ({
+        ...step,
+        status:
+          action === "block" && step.stepKey === "writing"
+            ? "blocked"
+            : action === "complete_current_step" && step.stepKey === "writing"
+              ? "completed"
+              : action === "complete_current_step" && step.stepKey === "review"
+                ? "running"
+                : step.status,
+      })),
+    });
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ run: nextRun }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<WorkflowsWorkspace initialTemplates={[template()]} initialRuns={[run()]} />);
+
+    fireEvent.click(screen.getByRole("button", { name: buttonLabel }));
+
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/workflows/runs/run-1/transition",
+        expect.objectContaining({
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ action, notes: "" }),
+        }),
+      ),
+    );
+  });
+
+  it("calls the transition API for resume on a blocked run", async () => {
+    const blockedRun = run({
+      status: "blocked",
+      steps: run().steps.map((step) => ({
+        ...step,
+        status: step.stepKey === "writing" ? "blocked" : step.status,
+      })),
+    });
+    const resumedRun = run({ status: "running" });
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ run: resumedRun }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<WorkflowsWorkspace initialTemplates={[template()]} initialRuns={[blockedRun]} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "恢复" }));
+
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/workflows/runs/run-1/transition",
+        expect.objectContaining({
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ action: "resume", notes: "" }),
+        }),
+      ),
+    );
+  });
+
+  it("surfaces API errors without crashing", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(jsonResponse({ error: "模板名称已存在" }, { status: 400 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<WorkflowsWorkspace initialTemplates={[template()]} initialRuns={[]} />);
+
+    fireEvent.change(screen.getByLabelText("模板名称"), {
+      target: { value: "公众号日更" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "创建模板" }));
+
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent("模板名称已存在"),
+    );
+    expect(screen.getByRole("heading", { name: "工作流工作台" })).toBeInTheDocument();
   });
 });
