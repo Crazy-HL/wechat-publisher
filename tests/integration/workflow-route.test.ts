@@ -103,11 +103,18 @@ describe("workflow routes", () => {
         templates: Array<{ id: string; name: string }>;
         runs: Array<{ steps: unknown[] }>;
       };
-      expect(listed.templates).toHaveLength(1);
+      expect(listed.templates).toHaveLength(5);
       expect(listed.templates[0]).toMatchObject({
         id: template.id,
         name: "公众号周更",
       });
+      expect(listed.templates.map((item) => item.name)).toEqual([
+        "公众号周更",
+        "公众号自动发布流程",
+        "公众号浏览器发布流程",
+        "公众号远程 API 发布流程",
+        "公众号贴图发布流程",
+      ]);
       expect(listed.runs).toHaveLength(1);
       expect(listed.runs[0]!.steps).toHaveLength(5);
     } finally {
