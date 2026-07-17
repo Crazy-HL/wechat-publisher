@@ -9,15 +9,28 @@ import {
   listProviderModels,
 } from "@/modules/settings/provider-model-list";
 import {
-  imageProviderSaveSchema,
-  textProviderSaveSchema,
+  optionalProviderApiKeySchema,
+  providerBaseUrlSchema,
 } from "@/modules/settings/schemas";
 import { guardMutationRequest } from "@/modules/security/mutation-request";
 
 const apiKey = "apiKey";
+
+const textModelListSettingsSchema = z.object({
+  baseUrl: providerBaseUrlSchema,
+  apiKey: optionalProviderApiKeySchema,
+  timeoutMs: z.number().int().min(1000).max(120000).default(30000),
+});
+
+const imageModelListSettingsSchema = z.object({
+  baseUrl: providerBaseUrlSchema,
+  apiKey: optionalProviderApiKeySchema,
+  timeoutMs: z.number().int().min(1000).max(180000).default(90000),
+});
+
 const modelListInputSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("text"), settings: textProviderSaveSchema }),
-  z.object({ kind: z.literal("image"), settings: imageProviderSaveSchema }),
+  z.object({ kind: z.literal("text"), settings: textModelListSettingsSchema }),
+  z.object({ kind: z.literal("image"), settings: imageModelListSettingsSchema }),
 ]);
 
 function invalidRequest() {

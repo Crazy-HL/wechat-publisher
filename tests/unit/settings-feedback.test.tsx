@@ -548,9 +548,6 @@ describe("settings feedback announcements", () => {
     fireEvent.change(screen.getByLabelText("文本 API Key"), {
       target: { value: "posted-text-secret" },
     });
-    fireEvent.change(screen.getByLabelText("文本模型名"), {
-      target: { value: "gpt5.5" },
-    });
     fireEvent.click(fetchModels);
 
     const selector = await screen.findByLabelText("选择文本模型");
@@ -573,7 +570,7 @@ describe("settings feedback announcements", () => {
       settings: {
         baseUrl: "https://text.example.test/v1",
         apiKey: "posted-text-secret",
-        model: "gpt5.5",
+        model: "",
       },
     });
   });
@@ -630,9 +627,6 @@ describe("settings feedback announcements", () => {
     fireEvent.change(screen.getByLabelText("图片 API Key"), {
       target: { value: "posted-image-secret" },
     });
-    fireEvent.change(screen.getByLabelText("图片模型名"), {
-      target: { value: "manual-image-model" },
-    });
     fireEvent.click(fetchModels);
 
     const selector = await screen.findByLabelText("选择图片模型");
@@ -647,7 +641,7 @@ describe("settings feedback announcements", () => {
       settings: {
         baseUrl: "https://image.example.test/v1",
         apiKey: "posted-image-secret",
-        model: "manual-image-model",
+        model: "",
       },
     });
   });

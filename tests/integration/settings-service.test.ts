@@ -1060,7 +1060,7 @@ describe("provider settings routes", () => {
           settings: {
             baseUrl: "https://posted-text.example.test/v1",
             apiKey: "posted-text-secret",
-            model: "typed-wrong-model",
+            model: "",
             temperature: 0.4,
             maxOutputTokens: 2000,
             timeoutMs: 6000,
@@ -1129,7 +1129,7 @@ describe("provider settings routes", () => {
           settings: {
             baseUrl: "https://image.example.test/v1",
             apiKey: "",
-            model: "typed-image-model",
+            model: "",
             size: "1536x1024",
             quality: "high",
             timeoutMs: 7000,
