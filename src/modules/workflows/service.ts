@@ -1,3 +1,4 @@
+import { defaultGzhDesignTheme } from "@/modules/design-themes/catalog";
 import type { AppDatabase } from "@/modules/db/client";
 import { createWorkflowRepository } from "./repository";
 import {
@@ -51,8 +52,8 @@ const builtInSkillWorkflowTemplates = [
     automationMode: "assisted",
     publishMethod: "api",
     defaultAuthor: "",
-    defaultTheme: "default",
-    defaultColor: "#ee7246",
+    defaultTheme: defaultGzhDesignTheme.id,
+    defaultColor: defaultGzhDesignTheme.color,
     steps: assistedArticleWorkflowSteps,
   },
   {
@@ -62,8 +63,8 @@ const builtInSkillWorkflowTemplates = [
     automationMode: "assisted",
     publishMethod: "browser",
     defaultAuthor: "",
-    defaultTheme: "default",
-    defaultColor: "#ee7246",
+    defaultTheme: defaultGzhDesignTheme.id,
+    defaultColor: defaultGzhDesignTheme.color,
     steps: assistedArticleWorkflowSteps,
   },
   {
@@ -73,8 +74,8 @@ const builtInSkillWorkflowTemplates = [
     automationMode: "assisted",
     publishMethod: "remote-api",
     defaultAuthor: "",
-    defaultTheme: "default",
-    defaultColor: "#ee7246",
+    defaultTheme: defaultGzhDesignTheme.id,
+    defaultColor: defaultGzhDesignTheme.color,
     steps: assistedArticleWorkflowSteps,
   },
   {
@@ -84,8 +85,8 @@ const builtInSkillWorkflowTemplates = [
     automationMode: "assisted",
     publishMethod: "browser",
     defaultAuthor: "",
-    defaultTheme: "default",
-    defaultColor: "#ee7246",
+    defaultTheme: defaultGzhDesignTheme.id,
+    defaultColor: defaultGzhDesignTheme.color,
     steps: imageTextWorkflowSteps,
   },
 ] satisfies NewWorkflowTemplate[];

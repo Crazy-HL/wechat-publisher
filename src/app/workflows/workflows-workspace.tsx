@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState, type CSSProperties, type FormEvent } from "react";
+import { defaultGzhDesignTheme, getGzhDesignTheme, gzhDesignThemes } from "@/modules/design-themes/catalog";
 import type {
   WorkflowRunStatus,
   WorkflowRunWithSteps,
@@ -163,6 +164,7 @@ export function WorkflowsWorkspace({
   const [runs, setRuns] = useState(initialRuns);
   const [pending, setPending] = useState<PendingAction>(null);
   const [error, setError] = useState<string | null>(null);
+  const [selectedDesignThemeId, setSelectedDesignThemeId] = useState(defaultGzhDesignTheme.id);
 
   const activeRuns = runs.filter((run) => activeRunStatuses.has(run.status)).length;
   const blockedRuns = runs.filter((run) => run.status === "blocked").length;
@@ -178,19 +180,22 @@ export function WorkflowsWorkspace({
         .filter((group) => group.runs.length > 0),
     [runs],
   );
+  const selectedDesignTheme = getGzhDesignTheme(selectedDesignThemeId) ?? defaultGzhDesignTheme;
 
   async function createTemplate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
     const formData = new FormData(form);
+    const defaultTheme = String(formData.get("defaultTheme") ?? selectedDesignTheme.id).trim() || selectedDesignTheme.id;
+    const designTheme = getGzhDesignTheme(defaultTheme);
     const payload = {
       name: String(formData.get("name") ?? "").trim(),
       description: String(formData.get("description") ?? "").trim(),
       automationMode: "manual",
       publishMethod: String(formData.get("publishMethod") ?? "api"),
       defaultAuthor: String(formData.get("defaultAuthor") ?? "").trim(),
-      defaultTheme: String(formData.get("defaultTheme") ?? "default").trim() || "default",
-      defaultColor: String(formData.get("defaultColor") ?? "#ee7246").trim() || "#ee7246",
+      defaultTheme,
+      defaultColor: designTheme?.color ?? selectedDesignTheme.color,
     };
 
     setPending({ kind: "template" });
@@ -207,6 +212,7 @@ export function WorkflowsWorkspace({
       }
       setTemplates((current) => [...current, body.template!]);
       form.reset();
+      setSelectedDesignThemeId(defaultGzhDesignTheme.id);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "无法创建工作流模板");
     } finally {
@@ -340,16 +346,24 @@ export function WorkflowsWorkspace({
                 默认作者
                 <input name="defaultAuthor" maxLength={64} style={inputStyle} />
               </label>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 120px", gap: 10 }}>
-                <label style={fieldStyle}>
-                  主题标识
-                  <input name="defaultTheme" defaultValue="default" maxLength={40} style={inputStyle} />
-                </label>
-                <label style={fieldStyle}>
-                  主题色
-                  <input name="defaultColor" defaultValue="#ee7246" pattern="^#[0-9a-fA-F]{6}$" style={inputStyle} />
-                </label>
-              </div>
+              <label style={fieldStyle}>
+                排版主题
+                <select
+                  name="defaultTheme"
+                  value={selectedDesignThemeId}
+                  onChange={(event) => setSelectedDesignThemeId(event.target.value)}
+                  style={inputStyle}
+                >
+                  {gzhDesignThemes.map((theme) => (
+                    <option key={theme.id} value={theme.id}>
+                      {theme.name} · {theme.useCases}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <p style={{ margin: 0, color: "var(--muted)", fontSize: 13, lineHeight: 1.6 }}>
+                已嵌入 isjiamu/gzh-design-skill 主题：{selectedDesignTheme.name} · {selectedDesignTheme.color}
+              </p>
               <button style={buttonStyle} disabled={pending?.kind === "template"} type="submit">
                 {pending?.kind === "template" ? "正在创建模板…" : "创建模板"}
               </button>
@@ -425,6 +439,9 @@ export function WorkflowsWorkspace({
                   </p>
                   <p style={{ margin: "10px 0 0", color: "var(--muted)", fontSize: 13 }}>
                     {item.steps.length} 个步骤 · {item.automationMode === "manual" ? "手动" : item.automationMode} · {item.publishMethod}
+                  </p>
+                  <p style={{ margin: "6px 0 0", color: "var(--muted)", fontSize: 13 }}>
+                    {getGzhDesignTheme(item.defaultTheme)?.name ?? item.defaultTheme} · {item.defaultColor}
                   </p>
                 </article>
               ))}

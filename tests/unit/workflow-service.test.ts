@@ -273,8 +273,8 @@ describe("workflow service", () => {
         automationMode: "assisted",
         publishMethod: "api",
         defaultAuthor: "",
-        defaultTheme: "default",
-        defaultColor: "#ee7246",
+        defaultTheme: "moyu-green",
+        defaultColor: "#059669",
       });
       expect(firstList.templates[0]?.steps.map((step) => step.executorType)).toEqual([
         "manual",
