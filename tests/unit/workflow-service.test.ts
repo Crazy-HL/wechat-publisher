@@ -252,6 +252,35 @@ describe("workflow repository", () => {
 });
 
 describe("workflow service", () => {
+  it("auto-creates the default official-account workflow template on first list", async () => {
+    const { database, cleanup } = createTestDatabase();
+    try {
+      const service = createWorkflowService(database);
+
+      const firstList = await service.list();
+      const secondList = await service.list();
+
+      expect(firstList.runs).toEqual([]);
+      expect(firstList.templates).toHaveLength(1);
+      expect(firstList.templates[0]).toMatchObject({
+        name: "公众号自动发布流程",
+        description: "从选题、写作、配图、审核到发布草稿的默认流程",
+        status: "active",
+        automationMode: "manual",
+        publishMethod: "api",
+        defaultAuthor: "",
+        defaultTheme: "default",
+        defaultColor: "#ee7246",
+      });
+      expect(firstList.templates[0]?.steps).toEqual(defaultWorkflowSteps);
+      expect(secondList.templates.map((template) => template.id)).toEqual(
+        firstList.templates.map((template) => template.id),
+      );
+    } finally {
+      cleanup();
+    }
+  });
+
   it("creates templates with default steps and parsed defaults", async () => {
     const { database, cleanup } = createTestDatabase();
     try {
