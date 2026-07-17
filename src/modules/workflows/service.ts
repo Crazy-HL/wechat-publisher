@@ -6,6 +6,7 @@ import {
   workflowTemplateCreateSchema,
   workflowTemplateUpdateSchema,
   workflowTransitionSchema,
+  type NewWorkflowTemplate,
   type WorkflowRunStep,
   type WorkflowRunStatus,
   type WorkflowRunCreateInput,
@@ -16,16 +17,78 @@ import {
 
 const terminalRunStatuses = new Set<WorkflowRunStatus>(["published", "cancelled"]);
 
-const defaultOfficialAccountWorkflowTemplate = {
-  name: "公众号自动发布流程",
-  description: "从选题、写作、配图、审核到发布草稿的默认流程",
-  status: "active" as const,
-  automationMode: "manual" as const,
-  publishMethod: "api" as const,
-  defaultAuthor: "",
-  defaultTheme: "default",
-  defaultColor: "#ee7246",
-};
+const assistedArticleWorkflowSteps = [
+  { key: "topic", name: "选题", type: "topic", executorType: "manual" },
+  { key: "writing", name: "AI 写作", type: "writing", executorType: "ai_text" },
+  { key: "image", name: "AI 配图", type: "image", executorType: "ai_image" },
+  { key: "review", name: "人工审核", type: "review", executorType: "manual" },
+  {
+    key: "publish",
+    name: "发布草稿",
+    type: "publish",
+    executorType: "wechat_publish",
+  },
+] satisfies NewWorkflowTemplate["steps"];
+
+const imageTextWorkflowSteps = [
+  { key: "topic", name: "素材主题", type: "topic", executorType: "manual" },
+  { key: "writing", name: "贴图文案", type: "writing", executorType: "ai_text" },
+  { key: "image", name: "贴图素材", type: "image", executorType: "manual" },
+  { key: "review", name: "人工审核", type: "review", executorType: "manual" },
+  {
+    key: "publish",
+    name: "发布贴图",
+    type: "publish",
+    executorType: "wechat_publish",
+  },
+] satisfies NewWorkflowTemplate["steps"];
+
+const builtInSkillWorkflowTemplates = [
+  {
+    name: "公众号自动发布流程",
+    description: "从选题、写作、配图、审核到发布草稿的默认流程",
+    status: "active",
+    automationMode: "assisted",
+    publishMethod: "api",
+    defaultAuthor: "",
+    defaultTheme: "default",
+    defaultColor: "#ee7246",
+    steps: assistedArticleWorkflowSteps,
+  },
+  {
+    name: "公众号浏览器发布流程",
+    description: "参考 baoyu-post-to-wechat 的浏览器发布路径，通过已登录公众号后台保存草稿。",
+    status: "active",
+    automationMode: "assisted",
+    publishMethod: "browser",
+    defaultAuthor: "",
+    defaultTheme: "default",
+    defaultColor: "#ee7246",
+    steps: assistedArticleWorkflowSteps,
+  },
+  {
+    name: "公众号远程 API 发布流程",
+    description: "参考 baoyu-post-to-wechat 的远程 API 路径，适合本机 IP 不在公众号白名单时使用。",
+    status: "active",
+    automationMode: "assisted",
+    publishMethod: "remote-api",
+    defaultAuthor: "",
+    defaultTheme: "default",
+    defaultColor: "#ee7246",
+    steps: assistedArticleWorkflowSteps,
+  },
+  {
+    name: "公众号贴图发布流程",
+    description: "参考 baoyu-post-to-wechat 的贴图/图文路径，整理多张图片后通过浏览器发布。",
+    status: "active",
+    automationMode: "assisted",
+    publishMethod: "browser",
+    defaultAuthor: "",
+    defaultTheme: "default",
+    defaultColor: "#ee7246",
+    steps: imageTextWorkflowSteps,
+  },
+] satisfies NewWorkflowTemplate[];
 
 function statusForCurrentStep(step: WorkflowRunStep): WorkflowRunStatus {
   if (step.type === "review") {
@@ -42,13 +105,14 @@ export function createWorkflowService(database: AppDatabase) {
 
   return {
     async list() {
-      let templates = await repository.listTemplates();
-      if (templates.length === 0) {
-        const defaultTemplate = await repository.createTemplate({
-          ...defaultOfficialAccountWorkflowTemplate,
-          steps: defaultWorkflowSteps,
-        });
-        templates = [defaultTemplate];
+      const templates = await repository.listTemplates();
+      const existingNames = new Set(templates.map((template) => template.name));
+      for (const template of builtInSkillWorkflowTemplates) {
+        if (existingNames.has(template.name)) {
+          continue;
+        }
+        templates.push(await repository.createTemplate(template));
+        existingNames.add(template.name);
       }
       const runs = await repository.listRunsWithSteps();
       return { templates, runs };

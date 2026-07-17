@@ -252,7 +252,7 @@ describe("workflow repository", () => {
 });
 
 describe("workflow service", () => {
-  it("auto-creates the default official-account workflow template on first list", async () => {
+  it("auto-creates built-in skill workflow templates on first list", async () => {
     const { database, cleanup } = createTestDatabase();
     try {
       const service = createWorkflowService(database);
@@ -261,20 +261,55 @@ describe("workflow service", () => {
       const secondList = await service.list();
 
       expect(firstList.runs).toEqual([]);
-      expect(firstList.templates).toHaveLength(1);
+      expect(firstList.templates.map((template) => template.name)).toEqual([
+        "公众号自动发布流程",
+        "公众号浏览器发布流程",
+        "公众号远程 API 发布流程",
+        "公众号贴图发布流程",
+      ]);
       expect(firstList.templates[0]).toMatchObject({
-        name: "公众号自动发布流程",
         description: "从选题、写作、配图、审核到发布草稿的默认流程",
         status: "active",
-        automationMode: "manual",
+        automationMode: "assisted",
         publishMethod: "api",
         defaultAuthor: "",
         defaultTheme: "default",
         defaultColor: "#ee7246",
       });
-      expect(firstList.templates[0]?.steps).toEqual(defaultWorkflowSteps);
+      expect(firstList.templates[0]?.steps.map((step) => step.executorType)).toEqual([
+        "manual",
+        "ai_text",
+        "ai_image",
+        "manual",
+        "wechat_publish",
+      ]);
       expect(secondList.templates.map((template) => template.id)).toEqual(
         firstList.templates.map((template) => template.id),
+      );
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("adds missing built-in skill templates even when user templates already exist", async () => {
+    const { database, cleanup } = createTestDatabase();
+    try {
+      const service = createWorkflowService(database);
+      const custom = await service.createTemplate({ name: "我的手动流程" });
+
+      const listed = await service.list();
+      const listedAgain = await service.list();
+
+      expect(listed.templates.map((template) => template.name)).toEqual([
+        "我的手动流程",
+        "公众号自动发布流程",
+        "公众号浏览器发布流程",
+        "公众号远程 API 发布流程",
+        "公众号贴图发布流程",
+      ]);
+      expect(listed.templates[0]?.id).toBe(custom.id);
+      expect(listedAgain.templates.map((template) => template.id)).toEqual(
+        listed.templates.map((template) => template.id),
       );
     } finally {
       cleanup();
@@ -351,11 +386,18 @@ describe("workflow service", () => {
 
       const { templates, runs } = await service.list();
 
-      expect(templates.map((template) => template.id)).toEqual([
+      expect(templates.map((template) => template.id).slice(0, 2)).toEqual([
         firstTemplate.id,
         secondTemplate.id,
       ]);
-      expect(templates.map((template) => template.name)).toEqual(["早报流程", "周报流程"]);
+      expect(templates.map((template) => template.name)).toEqual([
+        "早报流程",
+        "周报流程",
+        "公众号自动发布流程",
+        "公众号浏览器发布流程",
+        "公众号远程 API 发布流程",
+        "公众号贴图发布流程",
+      ]);
       expect(runs.map((run) => run.id)).toEqual([secondRun.id, firstRun.id]);
       expect(runs.map((run) => run.title)).toEqual(["产品周报", "AI 早报"]);
       expect(runs.map((run) => run.templateName)).toEqual(["周报流程", "早报流程"]);
