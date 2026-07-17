@@ -285,9 +285,9 @@ export function ProviderSettingsForm() {
     const payload = {
       kind,
       settings: {
-        ...draft,
-        hasApiKey: undefined,
+        baseUrl: draft.baseUrl,
         apiKey: draft.apiKey || undefined,
+        timeoutMs: draft.timeoutMs,
       },
     };
 
@@ -538,6 +538,9 @@ export function ProviderSettingsForm() {
         >
         <section style={{ marginTop: 32 }} aria-labelledby="image-provider-title">
           <h3 id="image-provider-title">图片模型</h3>
+          <p style={{ color: "var(--muted)", lineHeight: 1.7 }}>
+            图片 Base URL 通常填写 OpenAI 兼容地址，例如以 /v1 结尾的服务地址；获取列表会请求 /models。图片测试请优先选择 gpt-image-2、codex-gpt-image-2 或 auto 等图片生成模型。
+          </p>
           <div style={gridStyle}>
             <label>
               图片 Base URL

@@ -565,12 +565,12 @@ describe("settings feedback announcements", () => {
       method: "POST",
       headers: { "content-type": "application/json" },
     });
-    expect(requestBody).toMatchObject({
+    expect(requestBody).toEqual({
       kind: "text",
       settings: {
         baseUrl: "https://text.example.test/v1",
         apiKey: "posted-text-secret",
-        model: "",
+        timeoutMs: 30000,
       },
     });
   });
@@ -636,14 +636,28 @@ describe("settings feedback announcements", () => {
     const requestBody = JSON.parse(
       String((fetchMock.mock.calls[1]?.[1] as RequestInit).body),
     );
-    expect(requestBody).toMatchObject({
+    expect(requestBody).toEqual({
       kind: "image",
       settings: {
         baseUrl: "https://image.example.test/v1",
         apiKey: "posted-image-secret",
-        model: "",
+        timeoutMs: 90000,
       },
     });
+  });
+
+  it("shows image provider guidance for OpenAI-compatible model lists", async () => {
+    mockFetch(jsonResponse({ text: null, image: null }));
+    render(<ProviderSettingsForm />);
+
+    await screen.findByRole("button", { name: "获取图片模型列表" });
+
+    expect(
+      screen.getByText(/图片 Base URL 通常填写 OpenAI 兼容地址/),
+    ).toHaveTextContent("/v1");
+    expect(
+      screen.getByText(/获取列表会请求 \/models/),
+    ).toHaveTextContent("gpt-image-2、codex-gpt-image-2 或 auto");
   });
 
   it("announces brand success politely", async () => {
