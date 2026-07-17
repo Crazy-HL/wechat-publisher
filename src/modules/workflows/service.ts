@@ -16,6 +16,17 @@ import {
 
 const terminalRunStatuses = new Set<WorkflowRunStatus>(["published", "cancelled"]);
 
+const defaultOfficialAccountWorkflowTemplate = {
+  name: "公众号自动发布流程",
+  description: "从选题、写作、配图、审核到发布草稿的默认流程",
+  status: "active" as const,
+  automationMode: "manual" as const,
+  publishMethod: "api" as const,
+  defaultAuthor: "",
+  defaultTheme: "default",
+  defaultColor: "#ee7246",
+};
+
 function statusForCurrentStep(step: WorkflowRunStep): WorkflowRunStatus {
   if (step.type === "review") {
     return "reviewing";
@@ -31,10 +42,15 @@ export function createWorkflowService(database: AppDatabase) {
 
   return {
     async list() {
-      const [templates, runs] = await Promise.all([
-        repository.listTemplates(),
-        repository.listRunsWithSteps(),
-      ]);
+      let templates = await repository.listTemplates();
+      if (templates.length === 0) {
+        const defaultTemplate = await repository.createTemplate({
+          ...defaultOfficialAccountWorkflowTemplate,
+          steps: defaultWorkflowSteps,
+        });
+        templates = [defaultTemplate];
+      }
+      const runs = await repository.listRunsWithSteps();
       return { templates, runs };
     },
 
