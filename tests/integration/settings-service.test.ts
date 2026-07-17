@@ -18,6 +18,7 @@ afterEach(async () => {
   vi.doUnmock("@/modules/auth/server-context");
   vi.doUnmock("@/modules/settings/bootstrap");
   vi.doUnmock("@/modules/settings/provider-test");
+  vi.doUnmock("@/modules/settings/provider-model-list");
   vi.resetModules();
 });
 
@@ -1012,4 +1013,236 @@ describe("provider settings routes", () => {
       suggestion: "补全并修正模型配置后重新测试。",
     });
   });
+
+  it("lists current unsaved text models with the posted API key", async () => {
+    const database = { marker: "database" };
+    const service = {
+      getSecret: vi.fn().mockResolvedValue("stored-text-secret"),
+      getJson: vi.fn(),
+      setSecret: vi.fn(),
+      setJson: vi.fn(),
+    };
+    const modelListResult = {
+      ok: true as const,
+      kind: "text" as const,
+      latencyMs: 80,
+      models: [
+        { id: "gpt-5.5", ownedBy: "openai" },
+        { id: "qwen-plus" },
+      ],
+    };
+    const listProviderModels = vi.fn().mockResolvedValue(modelListResult);
+    vi.resetModules();
+    vi.doMock("@/modules/auth/server-context", () => ({
+      createServerAuthContext: vi.fn().mockResolvedValue({ database }),
+    }));
+    vi.doMock("@/modules/settings/bootstrap", () => ({
+      createMachineSettingsService: vi.fn().mockResolvedValue(service),
+    }));
+    vi.doMock("@/modules/settings/provider-model-list", async () => {
+      const actual = await vi.importActual<
+        typeof import("@/modules/settings/provider-model-list")
+      >("@/modules/settings/provider-model-list");
+      return { ...actual, listProviderModels };
+    });
+
+    const { POST } = await import("@/app/api/settings/providers/models/route");
+    const response = await POST(
+      new Request("http://localhost/api/settings/providers/models", {
+        method: "POST",
+        headers: {
+          host: "localhost",
+          origin: "http://localhost",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          kind: "text",
+          settings: {
+            baseUrl: "https://posted-text.example.test/v1",
+            apiKey: "posted-text-secret",
+            model: "typed-wrong-model",
+            temperature: 0.4,
+            maxOutputTokens: 2000,
+            timeoutMs: 6000,
+          },
+        }),
+      }),
+    );
+    const responseBody = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(responseBody).toEqual(modelListResult);
+    expect(JSON.stringify(responseBody)).not.toContain("posted-text-secret");
+    expect(JSON.stringify(responseBody)).not.toContain("stored-text-secret");
+    expect(listProviderModels).toHaveBeenCalledWith({
+      kind: "text",
+      baseUrl: "https://posted-text.example.test/v1",
+      apiKey: "posted-text-secret",
+      timeoutMs: 6000,
+    });
+    expect(service.getSecret).not.toHaveBeenCalled();
+    expect(service.getJson).not.toHaveBeenCalled();
+    expect(service.setSecret).not.toHaveBeenCalled();
+    expect(service.setJson).not.toHaveBeenCalled();
+  });
+
+  it("lists image models using the stored encrypted API key when omitted", async () => {
+    const database = { marker: "database" };
+    const service = {
+      getSecret: vi.fn().mockResolvedValue("stored-image-secret"),
+      getJson: vi.fn(),
+      setSecret: vi.fn(),
+      setJson: vi.fn(),
+    };
+    const modelListResult = {
+      ok: true as const,
+      kind: "image" as const,
+      latencyMs: 90,
+      models: [{ id: "gpt-image-1", ownedBy: "openai" }],
+    };
+    const listProviderModels = vi.fn().mockResolvedValue(modelListResult);
+    vi.resetModules();
+    vi.doMock("@/modules/auth/server-context", () => ({
+      createServerAuthContext: vi.fn().mockResolvedValue({ database }),
+    }));
+    vi.doMock("@/modules/settings/bootstrap", () => ({
+      createMachineSettingsService: vi.fn().mockResolvedValue(service),
+    }));
+    vi.doMock("@/modules/settings/provider-model-list", async () => {
+      const actual = await vi.importActual<
+        typeof import("@/modules/settings/provider-model-list")
+      >("@/modules/settings/provider-model-list");
+      return { ...actual, listProviderModels };
+    });
+
+    const { POST } = await import("@/app/api/settings/providers/models/route");
+    const response = await POST(
+      new Request("http://localhost/api/settings/providers/models", {
+        method: "POST",
+        headers: {
+          host: "localhost",
+          origin: "http://localhost",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          kind: "image",
+          settings: {
+            baseUrl: "https://image.example.test/v1",
+            apiKey: "",
+            model: "typed-image-model",
+            size: "1536x1024",
+            quality: "high",
+            timeoutMs: 7000,
+          },
+        }),
+      }),
+    );
+    const responseBody = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(responseBody).toEqual(modelListResult);
+    expect(JSON.stringify(responseBody)).not.toContain("stored-image-secret");
+    expect(service.getSecret).toHaveBeenCalledWith("ai.image", "apiKey");
+    expect(listProviderModels).toHaveBeenCalledWith({
+      kind: "image",
+      baseUrl: "https://image.example.test/v1",
+      apiKey: "stored-image-secret",
+      timeoutMs: 7000,
+    });
+    expect(service.getJson).not.toHaveBeenCalled();
+    expect(service.setSecret).not.toHaveBeenCalled();
+    expect(service.setJson).not.toHaveBeenCalled();
+  });
+
+  it("returns INVALID_SETTINGS when no posted or stored API key is available for model listing", async () => {
+    const database = { marker: "database" };
+    const service = { getSecret: vi.fn().mockResolvedValue(undefined) };
+    const listProviderModels = vi.fn();
+    vi.resetModules();
+    vi.doMock("@/modules/auth/server-context", () => ({
+      createServerAuthContext: vi.fn().mockResolvedValue({ database }),
+    }));
+    vi.doMock("@/modules/settings/bootstrap", () => ({
+      createMachineSettingsService: vi.fn().mockResolvedValue(service),
+    }));
+    vi.doMock("@/modules/settings/provider-model-list", async () => {
+      const actual = await vi.importActual<
+        typeof import("@/modules/settings/provider-model-list")
+      >("@/modules/settings/provider-model-list");
+      return { ...actual, listProviderModels };
+    });
+
+    const { POST } = await import("@/app/api/settings/providers/models/route");
+    const response = await POST(
+      new Request("http://localhost/api/settings/providers/models", {
+        method: "POST",
+        headers: {
+          host: "localhost",
+          origin: "http://localhost",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          kind: "text",
+          settings: {
+            baseUrl: "https://text.example.test/v1",
+            apiKey: "",
+            model: "typed-text-model",
+            temperature: 0.4,
+            maxOutputTokens: 2000,
+            timeoutMs: 6000,
+          },
+        }),
+      }),
+    );
+
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toMatchObject({
+      ok: false,
+      kind: "text",
+      code: "INVALID_SETTINGS",
+    });
+    expect(service.getSecret).toHaveBeenCalledWith("ai.text", "apiKey");
+    expect(listProviderModels).not.toHaveBeenCalled();
+  });
+
+  it("returns a JSON failure for invalid model-list route bodies", async () => {
+    const database = { marker: "database" };
+    const service = { getSecret: vi.fn().mockResolvedValue("stored-secret") };
+    vi.resetModules();
+    vi.doMock("@/modules/auth/server-context", () => ({
+      createServerAuthContext: vi.fn().mockResolvedValue({ database }),
+    }));
+    vi.doMock("@/modules/settings/bootstrap", () => ({
+      createMachineSettingsService: vi.fn().mockResolvedValue(service),
+    }));
+
+    const { POST } = await import("@/app/api/settings/providers/models/route");
+    const response = await POST(
+      new Request("http://localhost/api/settings/providers/models", {
+        method: "POST",
+        headers: {
+          host: "localhost",
+          origin: "http://localhost",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          kind: "text",
+          settings: {
+            baseUrl: "not-a-url",
+            apiKey: "",
+            model: "typed-text-model",
+            timeoutMs: 6000,
+          },
+        }),
+      }),
+    );
+
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toMatchObject({
+      ok: false,
+      kind: "text",
+      code: "INVALID_SETTINGS",
+    });
+  });
+
 });
