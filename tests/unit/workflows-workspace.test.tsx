@@ -91,9 +91,12 @@ afterEach(() => {
 });
 
 describe("WorkflowsWorkspace", () => {
-  it("renders summary, templates, runs, and step progress from initial props", () => {
+  it("renders summary, templates, runs, theme labels, and step progress from initial props", () => {
     render(
-      <WorkflowsWorkspace initialTemplates={[template()]} initialRuns={[run()]} />,
+      <WorkflowsWorkspace
+        initialTemplates={[template({ defaultTheme: "moyu-green", defaultColor: "#059669" })]}
+        initialRuns={[run()]}
+      />,
     );
 
     expect(screen.getByRole("heading", { name: "工作流工作台" })).toBeInTheDocument();
@@ -101,6 +104,7 @@ describe("WorkflowsWorkspace", () => {
     expect(screen.getByText("1 个进行中")) .toBeInTheDocument();
     expect(screen.getByText("0 个阻塞")) .toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "公众号日更" })).toBeInTheDocument();
+    expect(screen.getByText("摸鱼绿 · #059669")).toBeInTheDocument();
 
     const runCard = screen.getByTestId("workflow-run-run-1");
     expect(within(runCard).getByRole("heading", { name: "第一篇文章" })).toBeInTheDocument();
@@ -110,6 +114,18 @@ describe("WorkflowsWorkspace", () => {
     expect(within(runCard).getByText("选题 · 已完成")) .toBeInTheDocument();
     expect(within(runCard).getByText("写作 · 进行中")) .toBeInTheDocument();
     expect(within(runCard).getByText("审核 · 待处理")) .toBeInTheDocument();
+  });
+
+  it("offers gzh-design-skill themes as selectable workflow template themes", () => {
+    render(<WorkflowsWorkspace initialTemplates={[template()]} initialRuns={[]} />);
+
+    const themeSelect = screen.getByLabelText("排版主题");
+    expect(within(themeSelect).getByRole("option", { name: "摸鱼绿 · 教程、测评、清单、工具盘点" })).toHaveValue("moyu-green");
+    expect(within(themeSelect).getByRole("option", { name: "红白色系 · 深度分析、观点、力量感话题" })).toHaveValue("red-white");
+    expect(within(themeSelect).getByRole("option", { name: "石墨极简风 · 设计、科技评论、专业观点、高端品牌" })).toHaveValue("graphite-minimal");
+    expect(within(themeSelect).getByRole("option", { name: "留白禅意风 · 禅意冥想、极简生活、深度随笔、艺术留白" })).toHaveValue("zen-whitespace");
+    expect(within(themeSelect).getByRole("option", { name: "摸鱼票据风 · 测评、工具对比、创意评测" })).toHaveValue("moyu-ticket");
+    expect(within(themeSelect).getByRole("option", { name: "橄榄手记 · 内刊手记、深度评测、案例复盘、系统性说明文档" })).toHaveValue("olive-journal");
   });
 
   it("creates a template through the API and appends it to the template list", async () => {
@@ -125,6 +141,9 @@ describe("WorkflowsWorkspace", () => {
     fireEvent.change(screen.getByLabelText("模板描述"), {
       target: { value: "深度稿件" },
     });
+    fireEvent.change(screen.getByLabelText("排版主题"), {
+      target: { value: "red-white" },
+    });
     fireEvent.click(screen.getByRole("button", { name: "创建模板" }));
 
     await waitFor(() => expect(screen.getByRole("heading", { name: "专题流程" })).toBeInTheDocument());
@@ -139,8 +158,8 @@ describe("WorkflowsWorkspace", () => {
           automationMode: "manual",
           publishMethod: "api",
           defaultAuthor: "",
-          defaultTheme: "default",
-          defaultColor: "#ee7246",
+          defaultTheme: "red-white",
+          defaultColor: "#DC2626",
         }),
       }),
     );
