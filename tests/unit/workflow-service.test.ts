@@ -475,7 +475,7 @@ describe("workflow service", () => {
       let run = await service.createRun({ templateId: template.id, title: "终态文章" });
 
       run = await service.transitionRun(run.id, { action: "start" });
-      for (const _step of defaultWorkflowSteps) {
+      for (let index = 0; index < defaultWorkflowSteps.length; index += 1) {
         run = await service.transitionRun(run.id, { action: "complete_current_step" });
       }
 
