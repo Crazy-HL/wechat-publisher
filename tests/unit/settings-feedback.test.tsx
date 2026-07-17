@@ -509,6 +509,149 @@ describe("settings feedback announcements", () => {
     ).not.toBeInTheDocument();
   });
 
+
+
+
+
+  it("does not show empty model-list fallback before fetching models", async () => {
+    mockFetch(jsonResponse({ text: null, image: null }));
+    render(<ProviderSettingsForm />);
+
+    await screen.findByRole("button", { name: "获取文本模型列表" });
+    expect(
+      screen.queryByText("未返回可用模型，请手动填写模型名。"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("fetches text model IDs and lets the user select one", async () => {
+    const fetchMock = mockFetch(
+      jsonResponse({ text: null, image: null }),
+      jsonResponse({
+        ok: true,
+        kind: "text",
+        latencyMs: 80,
+        models: [
+          { id: "gpt-5.5", ownedBy: "openai" },
+          { id: "qwen-plus" },
+        ],
+      }),
+    );
+    render(<ProviderSettingsForm />);
+
+    const fetchModels = await screen.findByRole("button", {
+      name: "获取文本模型列表",
+    });
+    await waitFor(() => expect(fetchModels).toBeEnabled());
+    fireEvent.change(screen.getByLabelText("文本 Base URL"), {
+      target: { value: "https://text.example.test/v1" },
+    });
+    fireEvent.change(screen.getByLabelText("文本 API Key"), {
+      target: { value: "posted-text-secret" },
+    });
+    fireEvent.change(screen.getByLabelText("文本模型名"), {
+      target: { value: "gpt5.5" },
+    });
+    fireEvent.click(fetchModels);
+
+    const selector = await screen.findByLabelText("选择文本模型");
+    expect(selector).toHaveTextContent("gpt-5.5（openai）");
+    fireEvent.change(selector, { target: { value: "gpt-5.5" } });
+
+    expect(screen.getByLabelText("文本模型名")).toHaveValue("gpt-5.5");
+    const requestBody = JSON.parse(
+      String((fetchMock.mock.calls[1]?.[1] as RequestInit).body),
+    );
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(
+      "/api/settings/providers/models",
+    );
+    expect(fetchMock.mock.calls[1]?.[1]).toMatchObject({
+      method: "POST",
+      headers: { "content-type": "application/json" },
+    });
+    expect(requestBody).toMatchObject({
+      kind: "text",
+      settings: {
+        baseUrl: "https://text.example.test/v1",
+        apiKey: "posted-text-secret",
+        model: "gpt5.5",
+      },
+    });
+  });
+
+  it("keeps the typed text model when model-list fetching fails", async () => {
+    mockFetch(
+      jsonResponse({ text: null, image: null }),
+      jsonResponse({
+        ok: false,
+        kind: "text",
+        code: "HTTP_503",
+        message: "供应商服务暂不可用，无法读取模型列表。",
+        suggestion: "稍后重试；如果持续失败，请手动填写模型名。",
+      }),
+    );
+    render(<ProviderSettingsForm />);
+
+    const fetchModels = await screen.findByRole("button", {
+      name: "获取文本模型列表",
+    });
+    await waitFor(() => expect(fetchModels).toBeEnabled());
+    fireEvent.change(screen.getByLabelText("文本模型名"), {
+      target: { value: "manual-text-model" },
+    });
+    fireEvent.click(fetchModels);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("供应商服务暂不可用");
+    expect(alert).toHaveTextContent("稍后重试");
+    expect(screen.getByLabelText("文本模型名")).toHaveValue(
+      "manual-text-model",
+    );
+  });
+
+  it("fetches image model IDs and updates the image model input", async () => {
+    const fetchMock = mockFetch(
+      jsonResponse({ text: null, image: null }),
+      jsonResponse({
+        ok: true,
+        kind: "image",
+        latencyMs: 100,
+        models: [{ id: "gpt-image-1", ownedBy: "openai" }],
+      }),
+    );
+    render(<ProviderSettingsForm />);
+
+    const fetchModels = await screen.findByRole("button", {
+      name: "获取图片模型列表",
+    });
+    await waitFor(() => expect(fetchModels).toBeEnabled());
+    fireEvent.change(screen.getByLabelText("图片 Base URL"), {
+      target: { value: "https://image.example.test/v1" },
+    });
+    fireEvent.change(screen.getByLabelText("图片 API Key"), {
+      target: { value: "posted-image-secret" },
+    });
+    fireEvent.change(screen.getByLabelText("图片模型名"), {
+      target: { value: "manual-image-model" },
+    });
+    fireEvent.click(fetchModels);
+
+    const selector = await screen.findByLabelText("选择图片模型");
+    fireEvent.change(selector, { target: { value: "gpt-image-1" } });
+
+    expect(screen.getByLabelText("图片模型名")).toHaveValue("gpt-image-1");
+    const requestBody = JSON.parse(
+      String((fetchMock.mock.calls[1]?.[1] as RequestInit).body),
+    );
+    expect(requestBody).toMatchObject({
+      kind: "image",
+      settings: {
+        baseUrl: "https://image.example.test/v1",
+        apiKey: "posted-image-secret",
+        model: "manual-image-model",
+      },
+    });
+  });
+
   it("announces brand success politely", async () => {
     const savedBrand = {
       name: "文流",

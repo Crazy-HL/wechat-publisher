@@ -8,6 +8,10 @@ import {
   type ProviderTestKind,
   type ProviderTestResult,
 } from "@/modules/settings/provider-test-contract";
+import {
+  parseProviderModelListResult,
+  type ProviderListedModel,
+} from "@/modules/settings/provider-model-list-contract";
 
 type TextDraft = {
   baseUrl: string;
@@ -39,6 +43,13 @@ type Feedback = {
   message: string;
 };
 
+type ModelListState = {
+  loading: boolean;
+  requested: boolean;
+  models: ProviderListedModel[];
+  error: string | null;
+};
+
 const initialText: TextDraft = {
   baseUrl: "",
   apiKey: "",
@@ -57,6 +68,13 @@ const initialImage: ImageDraft = {
   quality: "high",
   timeoutMs: 90000,
   hasApiKey: false,
+};
+
+const initialModelListState: ModelListState = {
+  loading: false,
+  requested: false,
+  models: [],
+  error: null,
 };
 
 const fieldStyle: CSSProperties = {
@@ -111,6 +129,12 @@ export function ProviderSettingsForm() {
     image: null,
   });
   const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const [modelLists, setModelLists] = useState<
+    Record<ProviderTestKind, ModelListState>
+  >({
+    text: initialModelListState,
+    image: initialModelListState,
+  });
   const [testResults, setTestResults] = useState<
     Record<ProviderTestKind, ProviderTestResult | null>
   >({ text: null, image: null });
@@ -251,6 +275,128 @@ export function ProviderSettingsForm() {
     }
   }
 
+
+
+  async function fetchModels(kind: ProviderTestKind) {
+    setModelLists((current) => ({
+      ...current,
+      [kind]: { ...current[kind], loading: true, requested: true, error: null },
+    }));
+    const draft = kind === "text" ? text : image;
+    const payload = {
+      kind,
+      settings: {
+        ...draft,
+        hasApiKey: undefined,
+        apiKey: draft.apiKey || undefined,
+      },
+    };
+
+    try {
+      const response = await fetch("/api/settings/providers/models", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const body = await response.json().catch(() => null);
+      const result = parseProviderModelListResult(body);
+      if (!result || result.kind !== kind) {
+        setModelLists((current) => ({
+          ...current,
+          [kind]: {
+            ...current[kind],
+            loading: false,
+            requested: true,
+            error: "无法读取模型列表结果。请重新获取；持续失败时检查服务端脱敏日志。",
+          },
+        }));
+        return;
+      }
+
+      if (result.ok) {
+        setModelLists((current) => ({
+          ...current,
+          [kind]: { loading: false, requested: true, models: result.models, error: null },
+        }));
+        return;
+      }
+
+      setModelLists((current) => ({
+        ...current,
+        [kind]: {
+          ...current[kind],
+          loading: false,
+          requested: true,
+          error: `${result.message} ${result.suggestion}`,
+        },
+      }));
+    } catch {
+      setModelLists((current) => ({
+        ...current,
+        [kind]: {
+          ...current[kind],
+          loading: false,
+          requested: true,
+          error: "无法连接模型列表接口。确认应用正在运行并检查本机网络后重试。",
+        },
+      }));
+    }
+  }
+
+  function renderModelListControls(kind: ProviderTestKind) {
+    const state = modelLists[kind];
+    const labelPrefix = kind === "text" ? "文本" : "图片";
+    return (
+      <div style={{ marginTop: 12 }}>
+        <button
+          type="button"
+          disabled={state.loading}
+          onClick={() => fetchModels(kind)}
+        >
+          {state.loading
+            ? `正在获取${labelPrefix}模型列表…`
+            : `获取${labelPrefix}模型列表`}
+        </button>
+        {state.error ? (
+          <p role="alert" style={{ color: "#b91c1c", marginTop: 8 }}>
+            {state.error}
+          </p>
+        ) : null}
+        {!state.error && !state.loading && state.models.length > 0 ? (
+          <label style={{ display: "block", marginTop: 10 }}>
+            {`选择${labelPrefix}模型`}
+            <select
+              style={fieldStyle}
+              defaultValue=""
+              onChange={(event) => {
+                const nextModel = event.target.value;
+                if (!nextModel) {
+                  return;
+                }
+                if (kind === "text") {
+                  updateText((current) => ({ ...current, model: nextModel }));
+                } else {
+                  updateImage((current) => ({ ...current, model: nextModel }));
+                }
+              }}
+            >
+              <option value="">选择一个模型…</option>
+              {state.models.map((model) => (
+                <option key={model.id} value={model.id}>
+                  {model.ownedBy ? `${model.id}（${model.ownedBy}）` : model.id}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : null}
+        {state.requested && !state.error && !state.loading && state.models.length === 0 ? (
+          <p style={{ color: "var(--muted)", marginTop: 8 }}>
+            未返回可用模型，请手动填写模型名。
+          </p>
+        ) : null}
+      </div>
+    );
+  }
   return (
     <section aria-labelledby="provider-settings-title">
       <p className="dashboard-kicker">AI 服务</p>
@@ -371,6 +517,7 @@ export function ProviderSettingsForm() {
               {busy.text === "test" ? "正在测试文本模型…" : "测试文本模型"}
             </button>
           </div>
+          {renderModelListControls("text")}
           {testResults.text ? (
             <ProviderTestResultCard
               result={testResults.text}
@@ -484,6 +631,7 @@ export function ProviderSettingsForm() {
               {busy.image === "test" ? "正在测试图片模型…" : "测试图片模型"}
             </button>
           </div>
+          {renderModelListControls("image")}
           {testResults.image ? (
             <ProviderTestResultCard
               result={testResults.image}
