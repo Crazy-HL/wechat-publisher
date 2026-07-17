@@ -327,7 +327,10 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function parseModels(value: unknown, apiKey: string): ProviderListedModel[] | null {
+function parseModels(
+  value: unknown,
+  apiKey: string,
+): ProviderListedModel[] | null {
   if (!isJsonObject(value) || !Array.isArray(value.data)) {
     return null;
   }

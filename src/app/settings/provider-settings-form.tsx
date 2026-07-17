@@ -276,7 +276,6 @@ export function ProviderSettingsForm() {
   }
 
 
-
   async function fetchModels(kind: ProviderTestKind) {
     setModelLists((current) => ({
       ...current,
@@ -316,7 +315,12 @@ export function ProviderSettingsForm() {
       if (result.ok) {
         setModelLists((current) => ({
           ...current,
-          [kind]: { loading: false, requested: true, models: result.models, error: null },
+          [kind]: {
+            loading: false,
+            requested: true,
+            models: result.models,
+            error: null,
+          },
         }));
         return;
       }
