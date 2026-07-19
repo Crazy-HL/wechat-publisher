@@ -13,6 +13,8 @@ function createService(
     setSecret: vi.fn(),
     saveTextProvider: vi.fn(),
     saveImageProvider: vi.fn(),
+    saveWechatPublishing: vi.fn(),
+    getWechatPublishing: vi.fn(),
   };
 }
 

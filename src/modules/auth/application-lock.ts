@@ -139,7 +139,10 @@ async function readDarwinProcessIdentity(pid: number): Promise<string> {
   const { stdout } = await execFileAsync(
     "/bin/ps",
     ["-o", "lstart=", "-p", String(pid)],
-    { encoding: "utf8" },
+    {
+      encoding: "utf8",
+      env: { ...process.env, LANG: "C", LC_ALL: "C" },
+    },
   );
   const startedAt = stdout.trim().replace(/\s+/g, " ");
   if (!startedAt) {

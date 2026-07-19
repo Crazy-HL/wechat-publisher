@@ -215,6 +215,87 @@ describe("database migrations", () => {
     ).toMatchObject({ type: "INTEGER", notnull: 1 });
   });
 
+
+  it("removes the legacy workflow run foreign key from topic plan items", () => {
+    const database = createDatabase(":memory:");
+    cleanups.push(() => database.sqlite.close());
+
+    database.sqlite.pragma("foreign_keys = OFF");
+    database.sqlite.exec(`
+      create table workflow_topic_plans (
+        id text not null primary key,
+        brand_profile_id text not null,
+        title text not null,
+        days integer not null,
+        status text not null,
+        instruction text not null,
+        created_at integer not null,
+        updated_at integer not null
+      );
+
+      create table workflow_topic_plan_items (
+        id text not null primary key,
+        plan_id text not null,
+        day_index integer not null,
+        topic_title text not null,
+        logic text not null,
+        column_name text not null,
+        angle text not null,
+        reader_value text not null,
+        draft_json text not null,
+        article_html text not null,
+        cover_path text not null,
+        cover_url text not null,
+        status text not null,
+        workflow_run_id text not null,
+        created_at integer not null,
+        updated_at integer not null,
+        foreign key (plan_id) references workflow_topic_plans(id),
+        foreign key (workflow_run_id) references workflow_runs(id)
+      );
+
+      create unique index workflow_topic_plan_items_plan_day
+        on workflow_topic_plan_items(plan_id, day_index);
+
+      create index workflow_topic_plan_items_status
+        on workflow_topic_plan_items(status);
+
+      insert into workflow_topic_plans values (
+        'plan-1', 'brand-1', '七天计划', 7, 'active', '', 1, 1
+      );
+      insert into workflow_topic_plan_items values (
+        'item-1', 'plan-1', 1, '主题一', '逻辑一', '栏目一', '角度一',
+        '价值一', '{}', '', '', '', 'planned', '', 1, 1
+      );
+    `);
+    database.sqlite.pragma("foreign_keys = ON");
+
+    migrateDatabase(database);
+
+    const foreignKeys = database.sqlite.pragma(
+      "foreign_key_list(workflow_topic_plan_items)",
+    ) as Array<{ table: string; from: string }>;
+    expect(foreignKeys).toEqual([
+      expect.objectContaining({ table: "workflow_topic_plans", from: "plan_id" }),
+    ]);
+
+    expect(
+      database.sqlite
+        .prepare("select topic_title from workflow_topic_plan_items where id=?")
+        .pluck()
+        .get("item-1"),
+    ).toBe("主题一");
+
+    expect(() => {
+      database.sqlite.exec(`
+        insert into workflow_topic_plan_items values (
+          'item-2', 'plan-1', 2, '主题二', '逻辑二', '栏目二', '角度二',
+          '价值二', '{}', '', '', '', 'planned', '', 2, 2
+        )
+      `);
+    }).not.toThrow();
+  });
+
   it("rolls back all schema changes when migration fails", () => {
     const database = createDatabase(":memory:");
     cleanups.push(() => database.sqlite.close());

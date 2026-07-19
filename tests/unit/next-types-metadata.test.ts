@@ -2,13 +2,19 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-const expectedNextEnvironment = `/// <reference types="next" />
-/// <reference types="next/image-types/global" />
-import "./.next/types/routes.d.ts";
+const nextEnvironmentHeader = `/// <reference types="next" />
+/// <reference types="next/image-types/global" />`;
+const nextEnvironmentFooter = `
 
 // NOTE: This file should not be edited
 // see https://nextjs.org/docs/app/api-reference/config/typescript for more information.
 `;
+const expectedNextEnvironments = [
+  `${nextEnvironmentHeader}
+import "./.next/types/routes.d.ts";${nextEnvironmentFooter}`,
+  `${nextEnvironmentHeader}
+import "./.next/dev/types/routes.d.ts";${nextEnvironmentFooter}`,
+] as const;
 
 describe("Next.js TypeScript build metadata", () => {
   it("tracks the canonical declarations and both production and development route types", async () => {
@@ -34,7 +40,7 @@ describe("Next.js TypeScript build metadata", () => {
     expect(packageJson.scripts?.prebuild).toBe(
       "tsx scripts/check-next-types.ts",
     );
-    expect(nextEnvironment).toBe(expectedNextEnvironment);
+    expect(expectedNextEnvironments).toContain(nextEnvironment);
     expect(tsconfig.compilerOptions.strict).toBe(true);
     expect(tsconfig.compilerOptions.paths?.["@/*"]).toEqual(["./src/*"]);
     expect(tsconfig.include).toEqual(

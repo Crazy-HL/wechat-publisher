@@ -1,6 +1,7 @@
 import { AppShell } from "@/components/app-shell";
 import { BrandProfileForm } from "./brand-profile-form";
 import { ProviderSettingsForm } from "./provider-settings-form";
+import { WechatPublishingSettingsForm } from "./wechat-publishing-settings-form";
 import { SecuritySettingsForm } from "./security-settings-form";
 
 const cardStyle = {
@@ -55,6 +56,9 @@ export default function SettingsPage() {
           </div>
           <div style={cardStyle}>
             <ProviderSettingsForm />
+          </div>
+          <div style={cardStyle}>
+            <WechatPublishingSettingsForm />
           </div>
           <div style={cardStyle}>
             <SecuritySettingsForm />

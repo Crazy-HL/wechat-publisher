@@ -6,14 +6,19 @@ import {
   imageProviderSettingsSchema,
   textProviderSaveSchema,
   textProviderSettingsSchema,
+  wechatPublishingSaveSchema,
+  wechatPublishingSettingsSchema,
   type ImageProviderSaveInput,
   type TextProviderSaveInput,
+  type WechatPublishingSaveInput,
 } from "./schemas";
 
 const settingsKey = "settings";
 const apiKey = "apiKey";
 const textNamespace = "ai.text";
 const imageNamespace = "ai.image";
+const wechatPublishNamespace = "wechat.publish";
+const appSecretKey = "appSecret";
 
 export function createSettingsService(
   database: AppDatabase,
@@ -138,6 +143,54 @@ export function createSettingsService(
     return { ...settings, hasApiKey: true as const };
   }
 
+  async function saveWechatPublishing(input: WechatPublishingSaveInput) {
+    const candidate = wechatPublishingSaveSchema.parse(input);
+    const storedAppSecret =
+      candidate.appSecret ?? (await getSecret(wechatPublishNamespace, appSecretKey));
+    const parsed = wechatPublishingSettingsSchema.parse({
+      ...candidate,
+      appSecret: storedAppSecret ?? "",
+    });
+    if (parsed.publishMethod !== "browser" && (!parsed.appId || !parsed.appSecret)) {
+      throw new Error("WeChat App ID and App Secret are required for API publishing");
+    }
+    const { appSecret, ...settings } = parsed;
+    const encryptedSettings = await encryptSecret(JSON.stringify(settings), dataKey);
+    const encryptedAppSecret = candidate.appSecret
+      ? await encryptSecret(appSecret, dataKey)
+      : undefined;
+
+    await repository.upsertManyAtomic([
+      {
+        namespace: wechatPublishNamespace,
+        key: settingsKey,
+        encryptedValue: encryptedSettings,
+      },
+      ...(encryptedAppSecret
+        ? [
+            {
+              namespace: wechatPublishNamespace,
+              key: appSecretKey,
+              encryptedValue: encryptedAppSecret,
+            },
+          ]
+        : []),
+    ]);
+    return { ...settings, hasAppSecret: appSecret.length > 0 };
+  }
+
+  async function getWechatPublishing() {
+    const [settings, appSecret] = await Promise.all([
+      getJson<unknown>(wechatPublishNamespace, settingsKey),
+      getSecret(wechatPublishNamespace, appSecretKey),
+    ]);
+    if (!settings) {
+      return null;
+    }
+    const parsed = wechatPublishingSaveSchema.omit({ appSecret: true }).parse(settings);
+    return { ...parsed, appSecret, hasAppSecret: appSecret !== null };
+  }
+
   return {
     setSecret,
     getSecret,
@@ -145,6 +198,8 @@ export function createSettingsService(
     getJson,
     saveTextProvider,
     saveImageProvider,
+    saveWechatPublishing,
+    getWechatPublishing,
   };
 }
 

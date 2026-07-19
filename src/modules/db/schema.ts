@@ -97,3 +97,34 @@ export const workflowRunSteps = sqliteTable("workflow_run_steps", {
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });
+
+
+export const workflowTopicPlans = sqliteTable("workflow_topic_plans", {
+  id: text("id").primaryKey(),
+  brandProfileId: text("brand_profile_id").notNull(),
+  title: text("title").notNull(),
+  days: integer("days").notNull(),
+  status: text("status").notNull(),
+  instruction: text("instruction").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+export const workflowTopicPlanItems = sqliteTable("workflow_topic_plan_items", {
+  id: text("id").primaryKey(),
+  planId: text("plan_id").notNull(),
+  dayIndex: integer("day_index").notNull(),
+  topicTitle: text("topic_title").notNull(),
+  logic: text("logic").notNull(),
+  columnName: text("column_name").notNull(),
+  angle: text("angle").notNull(),
+  readerValue: text("reader_value").notNull(),
+  draftJson: text("draft_json").notNull(),
+  articleHtml: text("article_html").notNull(),
+  coverPath: text("cover_path").notNull(),
+  coverUrl: text("cover_url").notNull(),
+  status: text("status").notNull(),
+  workflowRunId: text("workflow_run_id").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});

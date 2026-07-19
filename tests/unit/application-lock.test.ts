@@ -102,6 +102,37 @@ async function startChildOwnedLock(path: string) {
 }
 
 describe("application lock", () => {
+  it.runIf(process.platform === "darwin")(
+    "retains ownership when macOS reports process start time in a localized format",
+    async () => {
+      const path = await createLockPath();
+      const previousLcAll = process.env.LC_ALL;
+      const previousLang = process.env.LANG;
+
+      process.env.LC_ALL = "zh_CN.UTF-8";
+      process.env.LANG = "zh_CN.UTF-8";
+      try {
+        const lock = await acquireApplicationLock(path);
+        cleanups.push(() => lock.release());
+
+        await expect(
+          lock.transferToProcess(process.pid),
+        ).resolves.toBeUndefined();
+      } finally {
+        if (previousLcAll === undefined) {
+          delete process.env.LC_ALL;
+        } else {
+          process.env.LC_ALL = previousLcAll;
+        }
+        if (previousLang === undefined) {
+          delete process.env.LANG;
+        } else {
+          process.env.LANG = previousLang;
+        }
+      }
+    },
+  );
+
   it("records a stable process identity with every acquired owner", async () => {
     const path = await createLockPath();
     const lock = await acquireApplicationLock(path);

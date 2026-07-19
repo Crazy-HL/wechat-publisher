@@ -178,6 +178,88 @@ describe("settings service", () => {
     );
   });
 
+  it("saves browser-based WeChat publishing without API credentials", async () => {
+    const { database, cleanup } = createTestDatabase();
+    cleanups.push(() => {
+      cleanup();
+    });
+    const service = createSettingsService(
+      database,
+      new Uint8Array(32).fill(20),
+    );
+
+    await expect(
+      service.saveWechatPublishing({ publishMethod: "browser" }),
+    ).resolves.toEqual({
+      publishMethod: "browser",
+      appId: "",
+      hasAppSecret: false,
+    });
+    await expect(service.getWechatPublishing()).resolves.toEqual({
+      publishMethod: "browser",
+      appId: "",
+      appSecret: null,
+      hasAppSecret: false,
+    });
+  });
+
+  it("requires WeChat API credentials when API publishing is selected", async () => {
+    const { database, cleanup } = createTestDatabase();
+    cleanups.push(() => {
+      cleanup();
+    });
+    const service = createSettingsService(
+      database,
+      new Uint8Array(32).fill(22),
+    );
+
+    await expect(
+      service.saveWechatPublishing({ publishMethod: "api" }),
+    ).rejects.toThrow("WeChat App ID and App Secret are required for API publishing");
+  });
+
+  it("stores WeChat publishing credentials encrypted and preserves the secret when omitted", async () => {
+    const { database, sqlite, cleanup } = createTestDatabase();
+    cleanups.push(() => {
+      cleanup();
+    });
+    const service = createSettingsService(
+      database,
+      new Uint8Array(32).fill(21),
+    );
+
+    const saved = await service.saveWechatPublishing({
+      appId: "wx-test-app",
+      appSecret: "wechat-secret",
+    });
+
+    expect(saved).toEqual({ publishMethod: "browser", appId: "wx-test-app", hasAppSecret: true });
+    expect(JSON.stringify(saved)).not.toContain("wechat-secret");
+    const encryptedSecret = sqlite
+      .prepare(
+        "select encrypted_value from encrypted_settings where namespace = ? and key = ?",
+      )
+      .pluck()
+      .get("wechat.publish", "appSecret") as string;
+    expect(encryptedSecret).toMatch(/^v1\./);
+    expect(encryptedSecret).not.toContain("wechat-secret");
+    await expect(service.getWechatPublishing()).resolves.toEqual({
+      publishMethod: "browser",
+      appId: "wx-test-app",
+      appSecret: "wechat-secret",
+      hasAppSecret: true,
+    });
+
+    await expect(
+      service.saveWechatPublishing({ appId: "wx-updated-app" }),
+    ).resolves.toEqual({ publishMethod: "browser", appId: "wx-updated-app", hasAppSecret: true });
+    await expect(service.getWechatPublishing()).resolves.toMatchObject({
+      appId: "wx-updated-app",
+      appSecret: "wechat-secret",
+      hasAppSecret: true,
+    });
+  });
+
   it("preserves the existing provider secret when it is omitted from an atomic metadata save", async () => {
     const { database, sqlite, cleanup } = createTestDatabase();
     cleanups.push(() => {

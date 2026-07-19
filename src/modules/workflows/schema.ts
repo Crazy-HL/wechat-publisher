@@ -173,3 +173,64 @@ export type NewWorkflowRunStep = Omit<
   WorkflowRunStep,
   "id" | "createdAt" | "updatedAt"
 >;
+
+export const workflowTopicPlanStatusSchema = z.enum(["draft", "active", "completed", "archived"]);
+export const workflowTopicPlanItemStatusSchema = z.enum([
+  "planned",
+  "drafted",
+  "cover_ready",
+  "ready_to_publish",
+  "scheduled",
+  "published",
+  "publish_failed",
+]);
+
+export type WorkflowTopicPlanStatus = z.infer<typeof workflowTopicPlanStatusSchema>;
+export type WorkflowTopicPlanItemStatus = z.infer<typeof workflowTopicPlanItemStatusSchema>;
+
+export type WorkflowTopicPlanItem = {
+  id: string;
+  planId: string;
+  dayIndex: number;
+  title: string;
+  topicTitle: string;
+  logic: string;
+  columnName: string;
+  angle: string;
+  readerValue: string;
+  draftJson: string;
+  articleHtml: string;
+  coverPath: string;
+  coverUrl: string;
+  status: WorkflowTopicPlanItemStatus;
+  workflowRunId: string;
+  createdAt: Date;
+  updatedAt: Date;
+};
+
+export type WorkflowTopicPlan = {
+  id: string;
+  brandProfileId: string;
+  title: string;
+  days: number;
+  status: WorkflowTopicPlanStatus;
+  instruction: string;
+  createdAt: Date;
+  updatedAt: Date;
+};
+
+export type WorkflowTopicPlanWithItems = WorkflowTopicPlan & {
+  items: WorkflowTopicPlanItem[];
+};
+
+export type NewWorkflowTopicPlanItem = Omit<
+  WorkflowTopicPlanItem,
+  "id" | "planId" | "title" | "draftJson" | "articleHtml" | "coverPath" | "coverUrl" | "status" | "workflowRunId" | "createdAt" | "updatedAt"
+>;
+
+export type NewWorkflowTopicPlan = Omit<
+  WorkflowTopicPlan,
+  "id" | "createdAt" | "updatedAt"
+> & {
+  items: NewWorkflowTopicPlanItem[];
+};

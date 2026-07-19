@@ -71,8 +71,27 @@ export const imageProviderSaveSchema = imageProviderPublicSettingsSchema.extend(
   apiKey: optionalProviderApiKeySchema,
 });
 
+export const wechatPublishingMethodSchema = z.enum(["browser", "api", "remote-api"]);
+export const wechatPublishingSettingsSchema = z.object({
+  publishMethod: wechatPublishingMethodSchema.default("browser"),
+  appId: z.string().trim().max(200).default(""),
+  appSecret: z.string().trim().max(8192).default(""),
+});
+export const wechatPublishingPublicSettingsSchema = wechatPublishingSettingsSchema.omit({
+  appSecret: true,
+});
+export const optionalWechatAppSecretSchema = z
+  .string()
+  .max(8192)
+  .transform((value) => (value.trim() === "" ? undefined : value.trim()))
+  .optional();
+export const wechatPublishingSaveSchema = wechatPublishingPublicSettingsSchema.extend({
+  appSecret: optionalWechatAppSecretSchema,
+});
+
 export type TextProviderSaveInput = z.input<typeof textProviderSaveSchema>;
 export type ImageProviderSaveInput = z.input<typeof imageProviderSaveSchema>;
+export type WechatPublishingSaveInput = z.input<typeof wechatPublishingSaveSchema>;
 
 export type TextProviderSettings = z.infer<
   typeof textProviderSettingsSchema
@@ -80,10 +99,16 @@ export type TextProviderSettings = z.infer<
 export type ImageProviderSettings = z.infer<
   typeof imageProviderSettingsSchema
 >;
+export type WechatPublishingSettings = z.infer<
+  typeof wechatPublishingSettingsSchema
+>;
 
 export type TextProviderSettingsInput = z.input<
   typeof textProviderSettingsSchema
 >;
 export type ImageProviderSettingsInput = z.input<
   typeof imageProviderSettingsSchema
+>;
+export type WechatPublishingSettingsInput = z.input<
+  typeof wechatPublishingSettingsSchema
 >;

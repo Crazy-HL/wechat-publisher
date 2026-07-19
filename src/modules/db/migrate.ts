@@ -1,5 +1,76 @@
 import type { AppDatabase } from "./client";
 
+type SqliteDatabase = AppDatabase["sqlite"];
+
+type ForeignKeyListRow = {
+  table: string;
+  from: string;
+};
+
+function rebuildTopicPlanItemsWithoutWorkflowRunForeignKey(
+  sqlite: SqliteDatabase,
+): void {
+  const foreignKeys = sqlite.pragma(
+    "foreign_key_list(workflow_topic_plan_items)",
+  ) as ForeignKeyListRow[];
+  const hasLegacyWorkflowRunForeignKey = foreignKeys.some(
+    (foreignKey) =>
+      foreignKey.table === "workflow_runs" &&
+      foreignKey.from === "workflow_run_id",
+  );
+
+  if (!hasLegacyWorkflowRunForeignKey) {
+    return;
+  }
+
+  sqlite.exec(`
+    drop index if exists workflow_topic_plan_items_plan_day;
+    drop index if exists workflow_topic_plan_items_status;
+
+    alter table workflow_topic_plan_items
+      rename to workflow_topic_plan_items_legacy;
+
+    create table workflow_topic_plan_items (
+      id text not null primary key,
+      plan_id text not null,
+      day_index integer not null,
+      topic_title text not null,
+      logic text not null,
+      column_name text not null,
+      angle text not null,
+      reader_value text not null,
+      draft_json text not null,
+      article_html text not null,
+      cover_path text not null,
+      cover_url text not null,
+      status text not null,
+      workflow_run_id text not null,
+      created_at integer not null,
+      updated_at integer not null,
+      foreign key (plan_id) references workflow_topic_plans(id)
+    );
+
+    insert into workflow_topic_plan_items (
+      id, plan_id, day_index, topic_title, logic, column_name, angle,
+      reader_value, draft_json, article_html, cover_path, cover_url, status,
+      workflow_run_id, created_at, updated_at
+    )
+    select
+      id, plan_id, day_index, topic_title, logic, column_name, angle,
+      reader_value, draft_json, article_html, cover_path, cover_url, status,
+      workflow_run_id, created_at, updated_at
+    from workflow_topic_plan_items_legacy;
+
+    drop table workflow_topic_plan_items_legacy;
+
+    create unique index workflow_topic_plan_items_plan_day
+      on workflow_topic_plan_items(plan_id, day_index);
+
+    create index workflow_topic_plan_items_status
+      on workflow_topic_plan_items(status);
+  `);
+}
+
 export function migrateDatabase({ sqlite }: AppDatabase): void {
   const migrate = sqlite.transaction(() => {
     sqlite.exec(`
@@ -104,6 +175,47 @@ export function migrateDatabase({ sqlite }: AppDatabase): void {
 
       create index if not exists workflow_run_steps_run_order
         on workflow_run_steps(run_id, order_index);
+
+
+      create table if not exists workflow_topic_plans (
+        id text not null primary key,
+        brand_profile_id text not null,
+        title text not null,
+        days integer not null,
+        status text not null,
+        instruction text not null,
+        created_at integer not null,
+        updated_at integer not null
+      );
+
+      create index if not exists workflow_topic_plans_status_updated
+        on workflow_topic_plans(status, updated_at);
+
+      create table if not exists workflow_topic_plan_items (
+        id text not null primary key,
+        plan_id text not null,
+        day_index integer not null,
+        topic_title text not null,
+        logic text not null,
+        column_name text not null,
+        angle text not null,
+        reader_value text not null,
+        draft_json text not null,
+        article_html text not null,
+        cover_path text not null,
+        cover_url text not null,
+        status text not null,
+        workflow_run_id text not null,
+        created_at integer not null,
+        updated_at integer not null,
+        foreign key (plan_id) references workflow_topic_plans(id)
+      );
+
+      create unique index if not exists workflow_topic_plan_items_plan_day
+        on workflow_topic_plan_items(plan_id, day_index);
+
+      create index if not exists workflow_topic_plan_items_status
+        on workflow_topic_plan_items(status);
     `);
 
     const adminColumns = sqlite.pragma("table_info(admins)") as Array<{
@@ -114,6 +226,8 @@ export function migrateDatabase({ sqlite }: AppDatabase): void {
         "alter table admins add column session_generation integer not null default 0",
       );
     }
+
+    rebuildTopicPlanItemsWithoutWorkflowRunForeignKey(sqlite);
   });
 
   migrate();

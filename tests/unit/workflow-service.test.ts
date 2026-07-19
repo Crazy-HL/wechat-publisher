@@ -16,14 +16,69 @@ describe("workflow repository", () => {
         "workflow_run_steps",
         "workflow_runs",
         "workflow_templates",
+        "workflow_topic_plan_items",
+        "workflow_topic_plans",
       ]);
     } finally {
       cleanup();
     }
   });
 
-  it("persists templates and run step snapshots", async () => {
+
+  it("persists topic plans with item draft snapshots", async () => {
     const { database, cleanup } = createTestDatabase();
+    try {
+      const repository = createWorkflowRepository(database);
+      const plan = await repository.createTopicPlan({
+        brandProfileId: "brand-1",
+        title: "跨境电商 IP 风险 7 天计划",
+        days: 7,
+        status: "active",
+        instruction: "",
+        items: [
+          {
+            dayIndex: 1,
+            topicTitle: "为什么新品上架前要做 IP 风险预检",
+            logic: "系列开篇，建立风险认知。",
+            columnName: "合规预检",
+            angle: "从上架失败和申诉成本切入",
+            readerValue: "知道为什么要提前排查。",
+          },
+          {
+            dayIndex: 2,
+            topicTitle: "商标风险应该怎么查",
+            logic: "承接 Day 1，进入商标风险。",
+            columnName: "商标合规",
+            angle: "基础排查清单",
+            readerValue: "掌握商标检索步骤。",
+          },
+        ],
+      });
+
+      const updatedItem = await repository.updateTopicPlanItemDraft(plan.items[1]!.id, {
+        draftJson: JSON.stringify({ title: "商标风险应该怎么查", articleMarkdown: "# 商标风险应该怎么查" }),
+        articleHtml: "<h1>商标风险应该怎么查</h1>",
+        coverPath: "/api/workflows/covers/day-2.png",
+        coverUrl: "/api/workflows/covers/day-2.png",
+        status: "drafted",
+      });
+      const active = await repository.getActiveTopicPlanWithItems();
+
+      expect(plan.items).toHaveLength(2);
+      expect(updatedItem.status).toBe("drafted");
+      expect(active?.id).toBe(plan.id);
+      expect(active?.items[1]).toMatchObject({
+        id: plan.items[1]!.id,
+        status: "drafted",
+        draftJson: expect.stringContaining("商标风险应该怎么查"),
+        coverPath: "/api/workflows/covers/day-2.png",
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("persists templates and run step snapshots", async () => {    const { database, cleanup } = createTestDatabase();
     try {
       const repository = createWorkflowRepository(database);
       const template = await repository.createTemplate({
@@ -482,6 +537,38 @@ describe("workflow service", () => {
       run = await service.transitionRun(run.id, { action: "complete_current_step" });
       expect(run.status).toBe("published");
       expect(run.steps.every((step) => step.status === "completed")).toBe(true);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("does not let WeChat publish steps be completed without the publish service", async () => {
+    const { database, cleanup } = createTestDatabase();
+    try {
+      const service = createWorkflowService(database);
+      const { templates } = await service.list();
+      const template = templates.find((item) =>
+        item.automationMode === "assisted" &&
+        item.publishMethod === "api" &&
+        item.steps.some((step) => step.key === "publish" && step.executorType === "wechat_publish"),
+      );
+      expect(template).toBeDefined();
+      let run = await service.createRun({
+        templateId: template!.id,
+        title: "需要真实发布的文章",
+      });
+
+      run = await service.transitionRun(run.id, { action: "start" });
+      run = await service.transitionRun(run.id, { action: "complete_current_step" });
+      run = await service.transitionRun(run.id, { action: "complete_current_step" });
+      run = await service.transitionRun(run.id, { action: "complete_current_step" });
+      run = await service.transitionRun(run.id, { action: "complete_current_step" });
+
+      expect(run.status).toBe("ready_to_publish");
+      expect(run.currentStepKey).toBe("publish");
+      await expect(
+        service.transitionRun(run.id, { action: "complete_current_step" }),
+      ).rejects.toThrow("WeChat publish step must use the publish service");
     } finally {
       cleanup();
     }

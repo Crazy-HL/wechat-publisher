@@ -107,13 +107,27 @@ export function createWorkflowService(database: AppDatabase) {
   return {
     async list() {
       const templates = await repository.listTemplates();
-      const existingNames = new Set(templates.map((template) => template.name));
       for (const template of builtInSkillWorkflowTemplates) {
-        if (existingNames.has(template.name)) {
+        const alreadySeeded = templates.some(
+          (candidate) =>
+            candidate.name === template.name &&
+            candidate.automationMode === template.automationMode &&
+            candidate.publishMethod === template.publishMethod &&
+            candidate.steps.length === template.steps.length &&
+            candidate.steps.every((step, index) => {
+              const builtInStep = template.steps[index];
+              return (
+                builtInStep !== undefined &&
+                step.key === builtInStep.key &&
+                step.type === builtInStep.type &&
+                step.executorType === builtInStep.executorType
+              );
+            }),
+        );
+        if (alreadySeeded) {
           continue;
         }
         templates.push(await repository.createTemplate(template));
-        existingNames.add(template.name);
       }
       const runs = await repository.listRunsWithSteps();
       return { templates, runs };
@@ -235,6 +249,9 @@ export function createWorkflowService(database: AppDatabase) {
 
       if (current.status !== "running") {
         throw new Error("Current step is not running");
+      }
+      if (current.type === "publish" && current.executorType === "wechat_publish") {
+        throw new Error("WeChat publish step must use the publish service");
       }
       current.status = "completed";
       current.notes = parsed.notes || current.notes;
